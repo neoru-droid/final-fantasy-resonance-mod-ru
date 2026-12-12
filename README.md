@@ -9,7 +9,7 @@ Crystal-styled overlay and toolset for **FINAL FANTASY RESONANCE** (verified on 
 ## Download
 
 - [Latest Release on GitHub](https://github.com/neoru-droid/final-fantasy-resonance-mod-ru/releases/latest) - includes bilingual Mod-Menu (`FinalFantasyResonance-ModMenu-v1.0.zip`), EN-only edition (`FinalFantasyResonance-ModMenu-EN-v1.0.zip`), Cheat Engine tables (RU / EN), and 2 Chapter 1 Starter Saves.
-- [All packages, demo video and screenshots](https://neoru-droid.github.io/en/games/final-fantasy-resonance/)
+- [All packages, demo video and screenshots](https://neoru-droid.com/en/games/final-fantasy-resonance/)
 
 ## Features
 
@@ -54,7 +54,7 @@ Close the game and remove `winhttp.dll` (and `ffrs_mod.ini` if saved) from `FFRS
 ## Скачать
 
 - [Последний релиз на GitHub](https://github.com/neoru-droid/final-fantasy-resonance-mod-ru/releases/latest) - архивы мод-меню, таблицы Cheat Engine и 2 стартовых сохранения на начало Главы 1 (Замок Грандшелт).
-- [Страница игры, видео-демо и все сборки](https://neoru-droid.github.io/games/final-fantasy-resonance/)
+- [Страница игры, видео-демо и все сборки](https://neoru-droid.com/games/final-fantasy-resonance/)
 - [Поддержать проект на Boosty](https://boosty.to/cd_tixo)
 
 ## Возможности
