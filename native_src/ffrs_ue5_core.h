@@ -51,15 +51,15 @@ static const char* const kWhExportNames[NUM_WH_EXPORTS] = {
     "WinHttpQueryHeaders","WinHttpQueryHeadersEx","WinHttpQueryOption",
     "WinHttpReadData","WinHttpReadDataEx","WinHttpReadProxySettings",
     "WinHttpReadProxySettingsHvsi","WinHttpReceiveResponse","WinHttpRefreshProxySettings",
-    "WinHttpRegisterProxyChangeNotification","WinHttpResetAutoProxy","WinHttpSaveProxySettings",
+    "WinHttpRegisterProxyChangeNotification","WinHttpResetAutoProxy",
+    "WinHttpResolverGetProxyForUrl","WinHttpSaveProxyCredentials",
     "WinHttpSendRequest","WinHttpSetCredentials","WinHttpSetDefaultProxyConfiguration",
-    "WinHttpSetOption","WinHttpSetProxySettingsPerUser","WinHttpSetStatusCallback",
-    "WinHttpSetTimeouts","WinHttpTimeFromSystemTime","WinHttpTimeToSystemTime",
-    "WinHttpUnregisterProxyChangeNotification","WinHttpWebSocketClose",
-    "WinHttpWebSocketCompleteUpgrade","WinHttpWebSocketQueryCloseStatus",
-    "WinHttpWebSocketReceive","WinHttpWebSocketSend","WinHttpWebSocketShutdown",
-    "WinHttpWriteData","WinHttpWriteProxySettings","WinHttpWriteProxySettingsHvsi",
-    "WinHttpCreateUrlEx"
+    "WinHttpSetOption","WinHttpSetProxySettingsPerUser","WinHttpSetSecureLegacyServersAppCompat",
+    "WinHttpSetStatusCallback","WinHttpSetTimeouts","WinHttpTimeFromSystemTime",
+    "WinHttpTimeToSystemTime","WinHttpUnregisterProxyChangeNotification",
+    "WinHttpWebSocketClose","WinHttpWebSocketCompleteUpgrade",
+    "WinHttpWebSocketQueryCloseStatus","WinHttpWebSocketReceive","WinHttpWebSocketSend",
+    "WinHttpWebSocketShutdown","WinHttpWriteData","WinHttpWriteProxySettings"
 };
 
 static BOOL CALLBACK InitRealWinHttpOnce(PINIT_ONCE o, PVOID p, PVOID* c) {
@@ -182,6 +182,7 @@ typedef struct Ue5Runtime {
     int ffieldNameOff;
     int fpropOffsetOff;
     int processEventIdx;
+    uint8_t** diffRowSlotPtr;
 } Ue5Runtime;
 
 static Ue5Runtime g_ue = {};
@@ -458,6 +459,25 @@ static bool UeInit(void) {
                     }
                 }
                 break;
+            }
+        }
+    }
+
+    /* 6. g_CurDifficultyRow slot via unique GetCurDifficultyMRPointRate AOB (+0x28 = MRPointRate) */
+    {
+        const uint8_t pMrp[] = {
+            0x48,0x83,0xEC,0x28, 0x48,0x8B,0x05,0,0,0,0,
+            0x48,0x85,0xC0, 0x75,0x17, 0xE8,0,0x00,0x00,0x00,
+            0x48,0x85,0xC0, 0x75,0x0D, 0xF3,0x0F,0x10,0x05,0,0,0,0,
+            0x48,0x83,0xC4,0x28, 0xC3, 0xF3,0x0F,0x10,0x40,0x28
+        };
+        const char* mMrp = "xxxxxxx????xxxxxx?xxxxxxxxxxxx????xxxxxxxxxx";
+        uint8_t* hit = ScanPattern(g_ue.codeBase, g_ue.codeSize, pMrp, mMrp, sizeof(pMrp));
+        if (hit) {
+            int32_t disp = *(int32_t*)(hit + 7);
+            uint8_t** cand = (uint8_t**)(hit + 11 + disp);
+            if (IsReadablePtr(cand, 8)) {
+                g_ue.diffRowSlotPtr = cand;
             }
         }
     }

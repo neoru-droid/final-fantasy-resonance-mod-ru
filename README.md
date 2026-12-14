@@ -8,8 +8,8 @@ Crystal-styled overlay and toolset for **FINAL FANTASY RESONANCE** (verified on 
 
 ## Download
 
-- [Latest Release on GitHub](https://github.com/neoru-droid/final-fantasy-resonance-mod-ru/releases/latest) - includes bilingual Mod-Menu (`FinalFantasyResonance-ModMenu-v1.0.zip`), EN-only edition (`FinalFantasyResonance-ModMenu-EN-v1.0.zip`), Cheat Engine tables (RU / EN), and 2 Chapter 1 Starter Saves.
-- [All packages, demo video and screenshots](https://neoru-droid.com/en/games/final-fantasy-resonance/)
+- [Latest Release on GitHub](https://github.com/neoru-droid/final-fantasy-resonance-mod-ru/releases/latest) - includes bilingual Mod-Menu (`FinalFantasyResonance-ModMenu-v1.0.1.zip`), EN-only edition (`FinalFantasyResonance-ModMenu-EN-v1.0.1.zip`), Cheat Engine tables (RU / EN v1.1), and 2 Chapter 1 Starter Saves.
+- [All packages, demo video and screenshots](https://neoru-droid.github.io/en/games/final-fantasy-resonance/)
 
 ## Features
 
@@ -22,7 +22,7 @@ Crystal-styled overlay and toolset for **FINAL FANTASY RESONANCE** (verified on 
 ## Installation
 
 ### Windows
-1. Download `FinalFantasyResonance-ModMenu-v1.0.zip` (or `FinalFantasyResonance-ModMenu-EN-v1.0.zip` for English only) from [Releases](https://github.com/neoru-droid/final-fantasy-resonance-mod-ru/releases/latest).
+1. Download `FinalFantasyResonance-ModMenu-v1.0.1.zip` (or `FinalFantasyResonance-ModMenu-EN-v1.0.1.zip` for English only) from [Releases](https://github.com/neoru-droid/final-fantasy-resonance-mod-ru/releases/latest).
 2. Extract `FFRS/Binaries/Win64/winhttp.dll` into `<Game Folder>/FFRS/Binaries/Win64/` next to `FFRS-Win64-Shipping.exe`.
 3. Launch the game and press `F1` (`L3+R3` on gamepad) for the Crystal Tablet, or `F2` for the compact battle dock.
 
@@ -54,7 +54,7 @@ Close the game and remove `winhttp.dll` (and `ffrs_mod.ini` if saved) from `FFRS
 ## Скачать
 
 - [Последний релиз на GitHub](https://github.com/neoru-droid/final-fantasy-resonance-mod-ru/releases/latest) - архивы мод-меню, таблицы Cheat Engine и 2 стартовых сохранения на начало Главы 1 (Замок Грандшелт).
-- [Страница игры, видео-демо и все сборки](https://neoru-droid.com/games/final-fantasy-resonance/)
+- [Страница игры, видео-демо и все сборки](https://neoru-droid.github.io/games/final-fantasy-resonance/)
 - [Поддержать проект на Boosty](https://boosty.to/cd_tixo)
 
 ## Возможности
@@ -68,7 +68,7 @@ Close the game and remove `winhttp.dll` (and `ffrs_mod.ini` if saved) from `FFRS
 ## Установка
 
 ### Windows
-1. Скачайте архив `FinalFantasyResonance-ModMenu-v1.0.zip` со страницы [Releases](https://github.com/neoru-droid/final-fantasy-resonance-mod-ru/releases/latest).
+1. Скачайте архив `FinalFantasyResonance-ModMenu-v1.0.1.zip` со страницы [Releases](https://github.com/neoru-droid/final-fantasy-resonance-mod-ru/releases/latest).
 2. Распакуйте `FFRS/Binaries/Win64/winhttp.dll` в папку `<папка игры>/FFRS/Binaries/Win64/` рядом с `FFRS-Win64-Shipping.exe`.
 3. Запустите игру и нажмите `F1` (или `L3+R3` на геймпаде), чтобы открыть Кристальную Скрижаль, либо `F2` для компактной панели.
 
@@ -84,4 +84,5 @@ Close the game and remove `winhttp.dll` (and `ffrs_mod.ini` if saved) from `FFRS
 
 ## История обновлений
 
+- **v1.0.1:** исправлен множитель очков мастерства Видений (Vision MRP) после боя (масштабирование живого MRPointRate в таблице сложности с чистым откатом) и обновлены таблицы Cheat Engine до v1.1.
 - **v1.0:** первый релиз мод-меню, таблиц Cheat Engine и 2 стартовых сохранений.

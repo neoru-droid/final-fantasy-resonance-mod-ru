@@ -963,7 +963,7 @@ static void FfrsDrawAboutTab(void* g, float sc) {
                         NEORU_ARGB(255, 224, 240, 255), NEORU_ARGB(180, 0, 0, 0), g_fSec, g_gp.sfLeft);
 
     const wchar_t* aboutBody = FL(
-        L"FINAL FANTASY RESONANCE · Кристальная Скрижаль v1.0\n"
+        L"FINAL FANTASY RESONANCE · Кристальная Скрижаль v1.0.1\n"
         L"Автор: neoru-droid · Совместимо с русским переводом v1.0\n\n"
         L"Горячие клавиши:\n"
         L"  F1 / L3+R3 : открыть или скрыть полную Скрижаль\n"
@@ -971,7 +971,7 @@ static void FfrsDrawAboutTab(void* g, float sc) {
         L"  Alt+1..8 : быстрые печати боя и скорости\n"
         L"  Alt+0 : мгновенный сброс всех функций\n"
         L"  ESC : закрыть окно меню",
-        L"FINAL FANTASY RESONANCE · Crystal Tablet v1.0\n"
+        L"FINAL FANTASY RESONANCE · Crystal Tablet v1.0.1\n"
         L"Author: neoru-droid · Compatible with Russian Patch v1.0\n\n"
         L"Hotkeys:\n"
         L"  F1 / L3+R3 : toggle full Crystal Tablet\n"
@@ -1061,7 +1061,7 @@ static void FfrsRenderTablet(void* g, int w, int h, float sc) {
     NeoruDrawTextShadow(&g_gp, g, 24.0f * sc, fy, (float)w - 380.0f * sc, 22.0f * sc,
                         g_statusLine, NEORU_ARGB(210, 174, 210, 238), NEORU_ARGB(150, 0, 0, 0), g_fSmall, g_gp.sfLeft);
     wchar_t footR[80];
-    _snwprintf(footR, 79, FL(L"FINAL FANTASY RESONANCE v1.0 · Геймпад: L3+R3", L"FINAL FANTASY RESONANCE v1.0 · Pad: L3+R3"));
+    _snwprintf(footR, 79, FL(L"FINAL FANTASY RESONANCE v1.0.1 · Геймпад: L3+R3", L"FINAL FANTASY RESONANCE v1.0.1 · Pad: L3+R3"));
     NeoruDrawTextShadow(&g_gp, g, (float)w - 364.0f * sc, fy, 340.0f * sc, 22.0f * sc,
                         footR, NEORU_ARGB(165, 134, 170, 202), NEORU_ARGB(140, 0, 0, 0), g_fMini, g_gp.sfRight);
 }

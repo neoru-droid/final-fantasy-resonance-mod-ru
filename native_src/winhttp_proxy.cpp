@@ -545,7 +545,6 @@ static const wchar_t* FfrsNameByUnitId(int32_t uid, int slotFallback, bool isEn)
 #define FFRS_BTL_OFF_MAG       0x134
 #define FFRS_BTL_OFF_EXP       0x21C
 #define FFRS_BTL_OFF_GIL       0x220
-#define FFRS_BTL_OFF_MRP       0x228
 #define FFRS_BTL_OFF_DROP      0x230
 
 typedef struct FfrsBattleUnitBaseline {
@@ -556,12 +555,48 @@ typedef struct FfrsBattleUnitBaseline {
     int32_t baseMag;
     int32_t baseExp;
     int32_t baseGil;
-    int32_t baseMrp;
     int32_t baseDrop;
 } FfrsBattleUnitBaseline;
 
 static FfrsBattleUnitBaseline g_btlBases[32] = {};
 static int g_btlBaseCount = 0;
+
+static uint8_t* g_mrpRowPtr = NULL;
+static float g_origMrpRate = 1.0f;
+static bool g_mrpRateCaptured = false;
+
+static void FfrsRestoreDifficultyMrpRate(void) {
+    if (g_mrpRateCaptured && g_mrpRowPtr && IsWritablePtr(g_mrpRowPtr + 0x28, 4)) {
+        *(float*)(g_mrpRowPtr + 0x28) = g_origMrpRate;
+    }
+    g_mrpRateCaptured = false;
+    g_mrpRowPtr = NULL;
+}
+
+static void FfrsApplyDifficultyMrpRate(float mult) {
+    if (!g_ue.diffRowSlotPtr || !IsReadablePtr(g_ue.diffRowSlotPtr, 8)) return;
+    if (mult <= 1.01f) {
+        FfrsRestoreDifficultyMrpRate();
+        return;
+    }
+    uint8_t* row = *g_ue.diffRowSlotPtr;
+    if (!row) {
+        FfrsCallBflNoArgs("CPP_BFL_SaveDataPlayer", "GetCurDifficultyMRPointRate", NULL);
+        row = *g_ue.diffRowSlotPtr;
+    }
+    if (!row || !IsWritablePtr(row + 0x28, 4)) return;
+    if (!g_mrpRateCaptured || g_mrpRowPtr != row) {
+        if (g_mrpRateCaptured && g_mrpRowPtr && IsWritablePtr(g_mrpRowPtr + 0x28, 4)) {
+            *(float*)(g_mrpRowPtr + 0x28) = g_origMrpRate;
+        }
+        float cur = *(float*)(row + 0x28);
+        if (cur < 0.05f || cur > 100.0f) return;
+        g_mrpRowPtr = row;
+        g_origMrpRate = cur;
+        g_mrpRateCaptured = true;
+    }
+    *(float*)(row + 0x28) = FfrsComputeScaledMrpRate(g_origMrpRate, mult);
+}
 
 static FfrsBattleUnitBaseline* FfrsGetOrRecordBattleBase(uint8_t* u) {
     for (int i = 0; i < g_btlBaseCount; i++) {
@@ -576,7 +611,6 @@ static FfrsBattleUnitBaseline* FfrsGetOrRecordBattleBase(uint8_t* u) {
     b->baseMag = *(int32_t*)(u + FFRS_BTL_OFF_MAG);
     b->baseExp = *(int32_t*)(u + FFRS_BTL_OFF_EXP);
     b->baseGil = *(int32_t*)(u + FFRS_BTL_OFF_GIL);
-    b->baseMrp = *(int32_t*)(u + FFRS_BTL_OFF_MRP);
     b->baseDrop = *(int32_t*)(u + FFRS_BTL_OFF_DROP);
     return b;
 }
@@ -627,6 +661,9 @@ static void FfrsApplyBattleLiveTick(void) {
         }
     }
 
+    /* Keep DifficultyTable MRPointRate (+0x28) synced through battle & post-battle result screen */
+    FfrsApplyDifficultyMrpRate(FfrsExpMultFloat(g_st.expMrpMultIdx));
+
     if (nUnits <= 0) return;
 
     /* Live in-battle CPP_BtlUnitParameter enforcement (God Mode, Inf MP, Instant Stagger, Dmg/EXP/Gil/MRP/Drop) */
@@ -673,11 +710,10 @@ static void FfrsApplyBattleLiveTick(void) {
                 int32_t curBrk = *(int32_t*)(u + FFRS_BTL_OFF_CUR_BREAK);
                 if (curBrk > 1) *(int32_t*)(u + FFRS_BTL_OFF_CUR_BREAK) = 1;
             }
-            /* Reversible Enemy EXP, MRP, Gil & 100% Drop Rate */
+            /* Reversible Enemy EXP, Gil & 100% Drop Rate (Vision MRP scales via DifficultyTable +0x28) */
             float eMult = FfrsExpMultFloat(g_st.expMrpMultIdx);
             float gMult = FfrsExpMultFloat(g_st.gilMultIdx);
             *(int32_t*)(u + FFRS_BTL_OFF_EXP) = (int32_t)((float)b->baseExp * eMult + 0.5f);
-            *(int32_t*)(u + FFRS_BTL_OFF_MRP) = (int32_t)((float)b->baseMrp * eMult + 0.5f);
             *(int32_t*)(u + FFRS_BTL_OFF_GIL) = (int32_t)((float)b->baseGil * gMult + 0.5f);
             *(int32_t*)(u + FFRS_BTL_OFF_DROP) = g_st.dropSteal100 ? 100 : b->baseDrop;
         }
@@ -929,6 +965,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         DisableThreadLibraryCalls(hinst);
         FfrsStartRuntime();
     } else if (reason == DLL_PROCESS_DETACH) {
+        FfrsRestoreDifficultyMrpRate();
         FfrsUiDetachOnProcessExit();
     }
     return TRUE;

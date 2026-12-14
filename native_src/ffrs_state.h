@@ -8,7 +8,7 @@
 #include <ctype.h>
 #include "ffrs_catalog.h"
 
-#define FFRS_MOD_VERSION_W L"1.0"
+#define FFRS_MOD_VERSION_W L"1.0.1"
 #define FFRS_MAX_PARTY_HUD 4
 #define FFRS_MAX_SPAWNER_ROWS 7
 
@@ -231,6 +231,15 @@ static inline float FfrsSpeedFloat(int idx) {
 static inline float FfrsExpMultFloat(int idx) {
     static const float kV[4] = { 1.0f, 2.0f, 5.0f, 10.0f };
     return kV[(idx >= 0 && idx < 4) ? idx : 0];
+}
+
+static inline float FfrsComputeScaledMrpRate(float baseRate, float mult) {
+    if (baseRate < 0.05f || baseRate > 100.0f) baseRate = 1.0f;
+    if (mult <= 1.0f) return baseRate;
+    float scaled = baseRate * mult;
+    if (scaled < 0.05f) scaled = 0.05f;
+    if (scaled > 100.0f) scaled = 100.0f;
+    return scaled;
 }
 
 static inline float FfrsDmgMultFloat(int idx) {
