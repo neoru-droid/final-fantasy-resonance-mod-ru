@@ -1,6 +1,6 @@
 # FINAL FANTASY RESONANCE - Resonance Crystal Tablet (Mod-Menu)
 
-[Русская версия ниже](#ru)
+[Русский ↓](#user-content-ru)
 
 ![Cover](media/cover_wide.png)
 
@@ -9,7 +9,7 @@ Crystal-styled overlay and toolset for **FINAL FANTASY RESONANCE** (verified on 
 ## Download
 
 - [Latest Release on GitHub](https://github.com/neoru-droid/final-fantasy-resonance-mod-ru/releases/latest) - includes bilingual Mod-Menu (`FinalFantasyResonance-ModMenu-v1.0.1.zip`), EN-only edition (`FinalFantasyResonance-ModMenu-EN-v1.0.1.zip`), Cheat Engine tables (RU / EN v1.1), and 2 Chapter 1 Starter Saves.
-- [All packages, demo video and screenshots](https://neoru-droid.github.io/en/games/final-fantasy-resonance/)
+- [All packages, demo video and screenshots](https://neoru-droid.com/en/games/final-fantasy-resonance/)
 
 ## Features
 
@@ -45,16 +45,16 @@ Close the game and remove `winhttp.dll` (and `ffrs_mod.ini` if saved) from `FFRS
 
 ---
 
-<a id="ru"></a>
+<a id="user-content-ru"></a>
 
 # FINAL FANTASY RESONANCE - Кристальная Скрижаль Резонанса (Мод-меню)
 
-Панель инструментов для **FINAL FANTASY RESONANCE** (проверено на v1.0.1.0, UE 5.6.1) с переключением языка прямо в окне, выдвижной боевой панелью по `F2`, живым спавнером всех 26 Видений и 561 предмета и локальным менеджером резервных копий сохранений. Работает совместно с нашим русификатором и не изменяет исходные файлы игры.
+Панель инструментов для **FINAL FANTASY RESONANCE** (проверено на v1.0.1.0, UE 5.6.1) с переключением языка прямо в окне, выдвижной боевой панелью по `F2`, живым спавнером всех 26 Видений и 561 предмета и локальным менеджером резервных копий сохранений. Работает совместно с моим русификатором и не изменяет исходные файлы игры.
 
 ## Скачать
 
 - [Последний релиз на GitHub](https://github.com/neoru-droid/final-fantasy-resonance-mod-ru/releases/latest) - архивы мод-меню, таблицы Cheat Engine и 2 стартовых сохранения на начало Главы 1 (Замок Грандшелт).
-- [Страница игры, видео-демо и все сборки](https://neoru-droid.github.io/games/final-fantasy-resonance/)
+- [Страница игры, видео-демо и все сборки](https://neoru-droid.com/games/final-fantasy-resonance/)
 - [Поддержать проект на Boosty](https://boosty.to/cd_tixo)
 
 ## Возможности
