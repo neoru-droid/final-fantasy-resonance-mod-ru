@@ -26,16 +26,20 @@
 
 /* Engine callbacks implemented in winhttp_proxy.cpp */
 static void FfrsOnInit(void);
+static void FfrsOnUeReady(void);
 static void FfrsOnGameThreadCmd(int cmdId, int arg);
-static void FfrsOnPeriodicTick(void);
+static void FfrsOnPeriodicTick(bool viewOpen);
 static void FfrsSaveIniIfEnabled(void);
 static void FfrsSaveIniForce(void);
 static void FfrsOpenUrlSafe(const wchar_t* url);
+static void FfrsEnsureGameHwndHooked(void);
 
 /* Global state shared with winhttp_proxy.cpp */
 static FfrsModState g_st = {};
 static HWND g_gameHwnd = NULL;
-static WNDPROC g_origGameWndProc = NULL;
+static WNDPROC volatile g_origGameWndProc = NULL;
+static uint32_t g_lastUeInitAttemptMs = 0;
+static int g_ueInitFailures = 0;
 static HWND g_ovlHwnd = NULL;
 static NeoruGp g_gp = {};
 static NeoruFullscreenGuard g_fsGuard = {};
@@ -71,7 +75,11 @@ static bool g_dragging = false;
 static POINT g_dragOffset = {0, 0};
 static DWORD g_lastTickMs = 0;
 static float g_crystalPulse = 0.0f;
+#if NEORU_EN_ONLY
+static wchar_t g_statusLine[180] = L"Ready · F1 Tablet · F2 Quick Dock · Alt+0 Reset";
+#else
 static wchar_t g_statusLine[180] = L"Готово к работе · F1 Скрижаль · F2 Быстрая панель · Alt+0 сброс";
+#endif
 
 static FfrsSpawnerRow g_spawnerCache[FFRS_VISION_COUNT + FFRS_ITEM_COUNT];
 static int g_spawnerTotal = 0;
@@ -109,7 +117,8 @@ static void FfrsUiDetachOnProcessExit(void) {
 }
 
 static void FfrsDispatchGameThread(int cmdId, int arg) {
-    if (g_gameHwnd && IsWindow(g_gameHwnd) && g_origGameWndProc) {
+    WNDPROC orig = (WNDPROC)InterlockedCompareExchangePointer((PVOID*)&g_origGameWndProc, NULL, NULL);
+    if (g_gameHwnd && IsWindow(g_gameHwnd) && orig) {
         DWORD_PTR res = 0;
         SendMessageTimeoutW(g_gameHwnd, WM_NEORU_GAMETHREAD, (WPARAM)cmdId, (LPARAM)arg,
                             SMTO_ABORTIFHUNG, 1500, &res);
@@ -256,7 +265,7 @@ static void FfrsDrawPillButton(
     void* g, float x, float y, float w, float h,
     const wchar_t* label, int style, bool hovered, void* font
 ) {
-    /* style: 0=slate(off), 1=azure(on/primary), 2=emerald(heal), 3=ruby(visions), 4=danger */
+    /* style: 0=slate(off), 1=azure(on/primary), 2=ice-teal(heal), 3=ruby(visions), 4=danger */
     uint32_t top = NEORU_ARGB(225, 28, 44, 66);
     uint32_t bot = NEORU_ARGB(235, 18, 30, 48);
     uint32_t bdr = hovered ? NEORU_ARGB(240, 152, 224, 255) : NEORU_ARGB(160, 96, 134, 168);
@@ -268,9 +277,9 @@ static void FfrsDrawPillButton(
         bdr = NEORU_ARGB(235, 148, 226, 255);
         fg  = NEORU_ARGB(255, 255, 255, 255);
     } else if (style == 2) {
-        top = hovered ? NEORU_ARGB(245, 42, 162, 118) : NEORU_ARGB(240, 28, 134, 96);
-        bot = hovered ? NEORU_ARGB(245, 24, 116, 84) : NEORU_ARGB(240, 18, 96, 70);
-        bdr = NEORU_ARGB(225, 122, 234, 190);
+        top = hovered ? NEORU_ARGB(245, 38, 158, 178) : NEORU_ARGB(240, 24, 128, 148);
+        bot = hovered ? NEORU_ARGB(245, 20, 108, 126) : NEORU_ARGB(240, 16, 88, 104);
+        bdr = NEORU_ARGB(225, 118, 224, 236);
         fg  = NEORU_ARGB(255, 246, 255, 250);
     } else if (style == 3) {
         top = hovered ? NEORU_ARGB(245, 186, 62, 114) : NEORU_ARGB(240, 152, 44, 88);
@@ -533,9 +542,9 @@ static void FfrsDrawLeftColumn(void* g, float sc) {
 
         FfrsDrawCard(g, bx, by, bw1, bh, NEORU_ARGB(180, 14, 28, 42), NEORU_ARGB(100, 68, 102, 134));
         if (hpFrac > 0.01f) {
-            neoru_wow::detail::ScopedBrush hb(&g_gp);
-            if (hb.CreateSolid(NEORU_ARGB(245, 58, 208, 134))) {
-                g_gp.FillRectangle(g, hb.get(), bx + 1.0f, by + 1.0f, (bw1 - 2.0f) * hpFrac, bh - 2.0f);
+            neoru_wow::detail::ScopedBrush hpBrush(&g_gp);
+            if (hpBrush.CreateSolid(NEORU_ARGB(245, 58, 208, 134))) {
+                g_gp.FillRectangle(g, hpBrush.get(), bx + 1.0f, by + 1.0f, (bw1 - 2.0f) * hpFrac, bh - 2.0f);
             }
         }
 
@@ -834,7 +843,11 @@ static void FfrsDrawSpawnerTab(void* g, float sc) {
     if (g_st.searchQuery[0]) {
         _snwprintf(qDisp, 95, L"%ls%ls", g_st.searchQuery, g_searchFocused ? L"|" : L"");
     } else {
+#if NEORU_EN_ONLY
+        wcsncpy(qDisp, L"Search item or Vision name (click and type)...", 95);
+#else
         wcsncpy(qDisp, FL(L"Поиск по названию RU/EN (кликните и введите)...", L"Search RU/EN name (click and type)..."), 95);
+#endif
     }
     NeoruDrawTextShadow(
         &g_gp, g, rx + 26.0f * sc, sy, sw - 20.0f * sc, 32.0f * sc, qDisp,
@@ -889,7 +902,7 @@ static void FfrsDrawSpawnerTab(void* g, float sc) {
             FfrsDrawPillButton(g, bx1, y + 5.0f * sc, 80.0f * sc, rowH - 10.0f * sc,
                                FL(L"Открыть", L"Unlock"), 3, false, g_fMini);
             FfrsDrawPillButton(g, bx2, y + 5.0f * sc, 80.0f * sc, rowH - 10.0f * sc,
-                               L"Макс. MR", 1, false, g_fMini);
+                               FL(L"Макс. MR", L"Max MR"), 1, false, g_fMini);
         } else {
             FfrsDrawPillButton(g, bx1, y + 5.0f * sc, 80.0f * sc, rowH - 10.0f * sc, L"+1", 1, false, g_fTab);
             FfrsDrawPillButton(g, bx2, y + 5.0f * sc, 80.0f * sc, rowH - 10.0f * sc, L"+10", 2, false, g_fTab);
@@ -962,8 +975,19 @@ static void FfrsDrawAboutTab(void* g, float sc) {
                         FL(L"О МОД-МЕНЮ И ОБНОВЛЕНИЯ", L"ABOUT & UPDATES"),
                         NEORU_ARGB(255, 224, 240, 255), NEORU_ARGB(180, 0, 0, 0), g_fSec, g_gp.sfLeft);
 
+#if NEORU_EN_ONLY
+    const wchar_t* aboutBody =
+        L"FINAL FANTASY RESONANCE · Crystal Tablet v" FFRS_MOD_VERSION_W L"\n"
+        L"Author: neoru-droid · Live UE 5.6 Reflection Overlay\n\n"
+        L"Hotkeys:\n"
+        L"  F1 / L3+R3 : toggle full Crystal Tablet\n"
+        L"  F2 : collapsible right-edge battle dock\n"
+        L"  Alt+1..8 : instant battle & speed toggles\n"
+        L"  Alt+0 : panic rollback of all functions\n"
+        L"  ESC : close overlay";
+#else
     const wchar_t* aboutBody = FL(
-        L"FINAL FANTASY RESONANCE · Кристальная Скрижаль v1.0.1\n"
+        L"FINAL FANTASY RESONANCE · Кристальная Скрижаль v" FFRS_MOD_VERSION_W L"\n"
         L"Автор: neoru-droid · Совместимо с русским переводом v1.0\n\n"
         L"Горячие клавиши:\n"
         L"  F1 / L3+R3 : открыть или скрыть полную Скрижаль\n"
@@ -971,7 +995,7 @@ static void FfrsDrawAboutTab(void* g, float sc) {
         L"  Alt+1..8 : быстрые печати боя и скорости\n"
         L"  Alt+0 : мгновенный сброс всех функций\n"
         L"  ESC : закрыть окно меню",
-        L"FINAL FANTASY RESONANCE · Crystal Tablet v1.0.1\n"
+        L"FINAL FANTASY RESONANCE · Crystal Tablet v" FFRS_MOD_VERSION_W L"\n"
         L"Author: neoru-droid · Compatible with Russian Patch v1.0\n\n"
         L"Hotkeys:\n"
         L"  F1 / L3+R3 : toggle full Crystal Tablet\n"
@@ -980,6 +1004,7 @@ static void FfrsDrawAboutTab(void* g, float sc) {
         L"  Alt+0 : panic rollback of all functions\n"
         L"  ESC : close overlay"
     );
+#endif
     NeoruDrawTextShadow(&g_gp, g, rx + 18.0f * sc, y + 48.0f * sc, halfW - 36.0f * sc, 225.0f * sc,
                         aboutBody, NEORU_ARGB(235, 214, 232, 248), NEORU_ARGB(150, 0, 0, 0), g_fSmall, g_gp.sfLeftWrap);
 
@@ -1020,8 +1045,10 @@ static void FfrsRenderTablet(void* g, int w, int h, float sc) {
     /* Bilingual [RU | EN] Pill Switcher (top-right) */
     float lx = (float)w - 138.0f * sc;
     float ly = 26.0f * sc;
+#if !NEORU_EN_ONLY
     FfrsDrawPillButton(g, lx, ly, 44.0f * sc, 30.0f * sc, L"RU", NeoruIsEn() ? 0 : 1, false, g_fTab);
     FfrsDrawPillButton(g, lx + 46.0f * sc, ly, 44.0f * sc, 30.0f * sc, L"EN", NeoruIsEn() ? 1 : 0, false, g_fTab);
+#endif
     FfrsDrawPillButton(g, lx + 96.0f * sc, ly, 26.0f * sc, 30.0f * sc, L"×", 0, false, g_fTab);
 
     /* 5 Tabs */
@@ -1061,7 +1088,8 @@ static void FfrsRenderTablet(void* g, int w, int h, float sc) {
     NeoruDrawTextShadow(&g_gp, g, 24.0f * sc, fy, (float)w - 380.0f * sc, 22.0f * sc,
                         g_statusLine, NEORU_ARGB(210, 174, 210, 238), NEORU_ARGB(150, 0, 0, 0), g_fSmall, g_gp.sfLeft);
     wchar_t footR[80];
-    _snwprintf(footR, 79, FL(L"FINAL FANTASY RESONANCE v1.0.1 · Геймпад: L3+R3", L"FINAL FANTASY RESONANCE v1.0.1 · Pad: L3+R3"));
+    _snwprintf(footR, 79, FL(L"FINAL FANTASY RESONANCE v" FFRS_MOD_VERSION_W L" · Геймпад: L3+R3",
+                             L"FINAL FANTASY RESONANCE v" FFRS_MOD_VERSION_W L" · Pad: L3+R3"));
     NeoruDrawTextShadow(&g_gp, g, (float)w - 364.0f * sc, fy, 340.0f * sc, 22.0f * sc,
                         footR, NEORU_ARGB(165, 134, 170, 202), NEORU_ARGB(140, 0, 0, 0), g_fMini, g_gp.sfRight);
 }
@@ -1288,12 +1316,25 @@ static void FfrsSyncPosition(void) {
     }
 }
 
+static bool EnsureGdiplusOnFirstOpen(void) {
+    if (g_gp.initialized) return true;
+    FfrsEnsureGameHwndHooked();
+    if (!g_gameHwnd || !IsWindow(g_gameHwnd)) return false;
+    if (!NeoruGpInit(&g_gp)) return false;
+    NeoruGpAddMemoryFont(&g_gp, kFfrsOranienbaumTtf, (int)sizeof(kFfrsOranienbaumTtf));
+    g_logoImg = NeoruGpDecodePng(&g_gp, kFfrsLogoPng, sizeof(kFfrsLogoPng));
+    return true;
+}
+
 static void FfrsSetViewMode(FfrsViewMode mode) {
     if (!g_ovlHwnd) return;
-    if (mode != FFRS_VIEW_CLOSED && g_gameHwnd && IsWindow(g_gameHwnd)) {
-        NeoruFsSwitchResult fsRes = NeoruFsEnsureBorderlessWin32(&g_fsGuard, g_gameHwnd, NULL, NULL);
-        if (fsRes > 0) {
-            FfrsSetStatus(NeoruFsStatusText(0), NeoruFsStatusText(1));
+    if (mode != FFRS_VIEW_CLOSED) {
+        if (!EnsureGdiplusOnFirstOpen()) return;
+        if (g_gameHwnd && IsWindow(g_gameHwnd)) {
+            NeoruFsSwitchResult fsRes = NeoruFsEnsureBorderlessWin32(&g_fsGuard, g_gameHwnd, NULL, NULL);
+            if (fsRes > 0) {
+                FfrsSetStatus(NeoruFsStatusText(0), NeoruFsStatusText(1));
+            }
         }
     }
     g_viewMode = mode;
@@ -1309,9 +1350,12 @@ static void FfrsSetViewMode(FfrsViewMode mode) {
         ShowWindow(g_ovlHwnd, SW_SHOW);
         SetWindowPos(g_ovlHwnd, HWND_TOPMOST, ox, oy, w, h, SWP_SHOWWINDOW);
         SetForegroundWindow(g_ovlHwnd);
+        SetTimer(g_ovlHwnd, 1, 160, NULL);
+        if (g_ue.ready) FfrsDispatchGameThread(FFRS_CMD_REFRESH_TELEM, 0);
         FfrsPaintLayered();
     } else {
         g_particles.Clear();
+        SetTimer(g_ovlHwnd, 1, 500, NULL);
         ShowWindow(g_ovlHwnd, SW_HIDE);
         if (g_gameHwnd && IsWindow(g_gameHwnd)) {
             SetForegroundWindow(g_gameHwnd);
@@ -1323,8 +1367,10 @@ static bool FfrsHandleTabletClick(float lx, float ly) {
     /* Header right buttons: [RU | EN | x] */
     float ruX = (float)FFRS_TABLET_W - 138.0f;
     if (ly >= 22.0f && ly <= 60.0f) {
+#if !NEORU_EN_ONLY
         if (lx >= ruX && lx <= ruX + 44.0f) { NeoruSetLangEn(0); g_spawnerDirty = true; FfrsSetStatus(L"Язык интерфейса: Русский.", L"Language: Russian."); return true; }
         if (lx >= ruX + 46.0f && lx <= ruX + 90.0f) { NeoruSetLangEn(1); g_spawnerDirty = true; FfrsSetStatus(L"Язык интерфейса: English.", L"Language: English."); return true; }
+#endif
         if (lx >= ruX + 96.0f && lx <= ruX + 124.0f) { FfrsSetViewMode(FFRS_VIEW_CLOSED); return true; }
     }
 
@@ -1518,6 +1564,18 @@ static bool FfrsHandleDockClick(float lx, float ly) {
 /* =========================================================================
  * Subclassing, Window Proc & Foreground-Guarded Input Thread
  * ========================================================================= */
+static wchar_t FfrsDecodeCharW(HWND hwnd, WPARAM wp) {
+    if (hwnd && IsWindowUnicode(hwnd)) {
+        return (wchar_t)wp;
+    }
+    unsigned int ch = (unsigned int)wp;
+    if (ch < 0x80u) return (wchar_t)ch;
+    char mb = (char)(ch & 0xFFu);
+    wchar_t wc = 0;
+    if (MultiByteToWideChar(CP_ACP, 0, &mb, 1, &wc, 1) == 1) return wc;
+    return (wchar_t)ch;
+}
+
 static LRESULT CALLBACK FfrsGameSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NEORU_GAMETHREAD) {
         FfrsOnGameThreadCmd((int)wp, (int)lp);
@@ -1530,7 +1588,9 @@ static LRESULT CALLBACK FfrsGameSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPA
             return 0;
         }
     }
-    return CallWindowProcW(g_origGameWndProc, hwnd, msg, wp, lp);
+    WNDPROC orig = (WNDPROC)InterlockedCompareExchangePointer((PVOID*)&g_origGameWndProc, NULL, NULL);
+    if (orig) return CallWindowProcW(orig, hwnd, msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 static BOOL CALLBACK FfrsFindGameHwndCb(HWND hwnd, LPARAM lp) {
@@ -1549,13 +1609,28 @@ static BOOL CALLBACK FfrsFindGameHwndCb(HWND hwnd, LPARAM lp) {
 }
 
 static void FfrsEnsureGameHwndHooked(void) {
-    if (g_gameHwnd && IsWindow(g_gameHwnd)) return;
-    g_gameHwnd = NULL;
-    g_origGameWndProc = NULL;
-    EnumWindows(FfrsFindGameHwndCb, 0);
+    if (g_gameHwnd && IsWindow(g_gameHwnd) &&
+        InterlockedCompareExchangePointer((PVOID*)&g_origGameWndProc, NULL, NULL) != NULL) {
+        return;
+    }
+    if (!g_gameHwnd || !IsWindow(g_gameHwnd)) {
+        g_gameHwnd = NULL;
+        InterlockedExchangePointer((PVOID*)&g_origGameWndProc, NULL);
+        EnumWindows(FfrsFindGameHwndCb, 0);
+    }
     if (g_gameHwnd) {
-        WNDPROC prev = (WNDPROC)SetWindowLongPtrW(g_gameHwnd, GWLP_WNDPROC, (LONG_PTR)FfrsGameSubclassProc);
-        if (prev && prev != FfrsGameSubclassProc) g_origGameWndProc = prev;
+        WNDPROC cur = (WNDPROC)GetWindowLongPtrW(g_gameHwnd, GWLP_WNDPROC);
+        if (cur && cur != FfrsGameSubclassProc) {
+            InterlockedExchangePointer((PVOID*)&g_origGameWndProc, (PVOID)cur);
+            MemoryBarrier();
+            SetLastError(0);
+            WNDPROC prev = (WNDPROC)SetWindowLongPtrW(g_gameHwnd, GWLP_WNDPROC, (LONG_PTR)FfrsGameSubclassProc);
+            if (!prev && GetLastError() != 0) {
+                InterlockedExchangePointer((PVOID*)&g_origGameWndProc, NULL);
+            } else if (prev && prev != FfrsGameSubclassProc && prev != cur) {
+                InterlockedExchangePointer((PVOID*)&g_origGameWndProc, (PVOID)prev);
+            }
+        }
     }
 }
 
@@ -1629,7 +1704,7 @@ static LRESULT CALLBACK FfrsOvlWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         }
         case WM_CHAR: {
             if (g_viewMode == FFRS_VIEW_TABLET && g_tab == FFRS_TAB_SPAWNER && g_searchFocused) {
-                wchar_t ch = (wchar_t)wp;
+                wchar_t ch = FfrsDecodeCharW(hwnd, wp);
                 size_t len = wcslen(g_st.searchQuery);
                 if (ch == 8) { /* Backspace */
                     if (len > 0) { g_st.searchQuery[len - 1] = 0; g_st.spawnerScroll = 0; g_spawnerDirty = true; }
@@ -1648,9 +1723,19 @@ static LRESULT CALLBACK FfrsOvlWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 
             FfrsEnsureGameHwndHooked();
             if (!g_ue.ready) {
-                if (UeInit()) g_st.ueReady = true;
+                uint32_t backoff = FfrsUeInitBackoffMs(g_ueInitFailures);
+                if (FfrsShouldAttemptUeInit(g_ue.ready, (uint32_t)now, g_lastUeInitAttemptMs, backoff)) {
+                    g_lastUeInitAttemptMs = now ? (uint32_t)now : 1u;
+                    if (UeInit()) {
+                        g_ueInitFailures = 0;
+                        g_st.ueReady = true;
+                        FfrsOnUeReady();
+                    } else {
+                        g_ueInitFailures++;
+                    }
+                }
             }
-            if (g_ue.ready) FfrsOnPeriodicTick();
+            if (g_ue.ready) FfrsOnPeriodicTick(g_viewMode != FFRS_VIEW_CLOSED);
 
             if (g_viewMode != FFRS_VIEW_CLOSED) {
                 if (!IsGameWindowFocused()) {
@@ -1779,10 +1864,6 @@ static DWORD WINAPI FfrsUiThread(LPVOID lp) {
     Sleep(1800);
     NeoruFsGuardInit(&g_fsGuard);
     g_perf.BeginSession();
-    if (!NeoruGpInit(&g_gp)) return 0;
-
-    NeoruGpAddMemoryFont(&g_gp, kFfrsOranienbaumTtf, (int)sizeof(kFfrsOranienbaumTtf));
-    g_logoImg = NeoruGpDecodePng(&g_gp, kFfrsLogoPng, sizeof(kFfrsLogoPng));
     FfrsOnInit();
 
     WNDCLASSEXW wc = {};
@@ -1801,7 +1882,7 @@ static DWORD WINAPI FfrsUiThread(LPVOID lp) {
     );
     if (!g_ovlHwnd) return 0;
 
-    SetTimer(g_ovlHwnd, 1, 160, NULL);
+    SetTimer(g_ovlHwnd, 1, 500, NULL);
     CreateThread(NULL, 0, FfrsInputThread, NULL, 0, NULL);
 
     MSG msg;

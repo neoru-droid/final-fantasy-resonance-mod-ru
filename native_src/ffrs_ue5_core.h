@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "ffrs_runtime_guards.h"
 
 /* =========================================================================
  * 1. System32\winhttp.dll 92-export transparent proxy
@@ -119,7 +120,7 @@ static void EnsureXInput(void) {
 }
 
 /* =========================================================================
- * 3. Safe memory helpers & UE 5.4 Live Reflection (Denuvo-safe, 0 .text patch)
+ * 3. Safe memory helpers & UE 5.6 Live Reflection (Denuvo-safe, 0 .text patch)
  * ========================================================================= */
 static bool IsReadablePtr(const void* p, size_t sz) {
     if (!p || (uintptr_t)p < 0x10000ULL || (uintptr_t)p > 0x00007FFFFFFFFFFFULL) return false;
@@ -128,7 +129,8 @@ static bool IsReadablePtr(const void* p, size_t sz) {
     if (mbi.State != MEM_COMMIT) return false;
     DWORD prot = mbi.Protect & 0xFF;
     if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) return false;
-    return ((uintptr_t)p + sz) <= ((uintptr_t)mbi.BaseAddress + mbi.RegionSize);
+    uintptr_t rBase = (uintptr_t)mbi.BaseAddress;
+    return FfrsUeRegionCovers(rBase, rBase + mbi.RegionSize, p, sz);
 }
 
 static bool IsWritablePtr(const void* p, size_t sz) {
@@ -140,7 +142,8 @@ static bool IsWritablePtr(const void* p, size_t sz) {
     bool wr = (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE ||
                prot == PAGE_WRITECOPY || prot == PAGE_EXECUTE_WRITECOPY);
     if (!wr || (mbi.Protect & PAGE_GUARD)) return false;
-    return ((uintptr_t)p + sz) <= ((uintptr_t)mbi.BaseAddress + mbi.RegionSize);
+    uintptr_t rBase = (uintptr_t)mbi.BaseAddress;
+    return FfrsUeRegionCovers(rBase, rBase + mbi.RegionSize, p, sz);
 }
 
 static inline bool FastPtrOk(const void* p) {
@@ -186,56 +189,105 @@ typedef struct Ue5Runtime {
 } Ue5Runtime;
 
 static Ue5Runtime g_ue = {};
+static int g_peRetryCooldown = 0;
 
-static bool UeReadFName(uint32_t compIdx, char* out, size_t outCap) {
+typedef struct UeMemCache {
+    uintptr_t base;
+    uintptr_t end;
+} UeMemCache;
+
+typedef struct UeNameBlkCache {
+    uint32_t block;
+    uint8_t* blkPtr;
+    UeMemCache ptrRegion;
+    UeMemCache blkRegion;
+} UeNameBlkCache;
+
+static inline bool UeCachedReadable(UeMemCache* c, const void* p, size_t sz) {
+    if (!p || (uintptr_t)p < 0x10000ULL || (uintptr_t)p > 0x00007FFFFFFFFFFFULL) return false;
+    if (c && FfrsUeRegionCovers(c->base, c->end, p, sz)) return true;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(p, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    DWORD prot = mbi.Protect & 0xFF;
+    if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) return false;
+    uintptr_t rBase = (uintptr_t)mbi.BaseAddress;
+    uintptr_t rEnd = rBase + mbi.RegionSize;
+    if (c) { c->base = rBase; c->end = rEnd; }
+    return FfrsUeRegionCovers(rBase, rEnd, p, sz);
+}
+
+static bool UeReadFNameCached(uint32_t compIdx, char* out, size_t outCap, UeNameBlkCache* nc) {
+    if (!out || outCap < 2) return false;
     out[0] = 0;
     if (!g_ue.namePoolBlocks) return false;
     uint32_t block = compIdx >> 16;
-    uint32_t offset = (compIdx & 0xFFFF) * 2;
-    if (block >= 8192) return false;
-    uint8_t** blocks = (uint8_t**)g_ue.namePoolBlocks;
-    if (!IsReadablePtr(&blocks[block], 8)) return false;
-    uint8_t* blk = blocks[block];
-    if (!IsReadablePtr(blk + offset, 4)) return false;
-    uint16_t hdr = *(uint16_t*)(blk + offset);
+    uint32_t offset = (compIdx & 0xFFFF) * 2u;
+    if (block >= 8192u || offset > FFRS_UE_NAMEPOOL_BLOCK_BYTES - 4u) return false;
+    uint8_t* blk = NULL;
+    if (nc && nc->blkPtr && nc->block == block) {
+        blk = nc->blkPtr;
+    } else {
+        uint8_t** blocks = (uint8_t**)g_ue.namePoolBlocks;
+        if (!UeCachedReadable(nc ? &nc->ptrRegion : NULL, &blocks[block], 8)) return false;
+        blk = blocks[block];
+        if (!FastPtrOk(blk)) return false;
+        if (nc) {
+            nc->block = block;
+            nc->blkPtr = blk;
+            nc->blkRegion.base = 0;
+            nc->blkRegion.end = 0;
+        }
+    }
+    UeMemCache* br = nc ? &nc->blkRegion : NULL;
+    if (!UeCachedReadable(br, blk + offset, 4)) return false;
+    uint16_t hdr = *(const uint16_t*)(blk + offset);
     bool isWide = (hdr & 1) != 0;
     uint32_t len = (hdr >> 6);
-    if (len == 0 || len >= 256) return false;
+    uint32_t byteLen = isWide ? (len * 2u) : len;
+    if (!FfrsUeNamePoolBoundsOk(block, offset, byteLen)) return false;
+    if (!UeCachedReadable(br, blk + offset + 2, byteLen)) return false;
     size_t n = len < outCap - 1 ? len : outCap - 1;
     if (isWide) {
-        if (!IsReadablePtr(blk + offset + 2, len * 2)) return false;
         const uint16_t* w = (const uint16_t*)(blk + offset + 2);
         for (size_t i = 0; i < n; i++) out[i] = (w[i] < 128) ? (char)w[i] : '?';
     } else {
-        if (!IsReadablePtr(blk + offset + 2, len)) return false;
         memcpy(out, blk + offset + 2, n);
     }
     out[n] = 0;
     return true;
 }
 
+static bool UeReadFName(uint32_t compIdx, char* out, size_t outCap) {
+    return UeReadFNameCached(compIdx, out, outCap, NULL);
+}
+
 static bool UeReadFNameFast(uint32_t compIdx, char* out, size_t outCap) {
-    out[0] = 0;
-    if (!g_ue.namePoolBlocks) return false;
-    uint32_t block = compIdx >> 16;
-    uint32_t offset = (compIdx & 0xFFFF) * 2;
-    if (block >= 8192) return false;
-    uint8_t** blocks = (uint8_t**)g_ue.namePoolBlocks;
-    uint8_t* blk = blocks[block];
-    if (!FastPtrOk(blk)) return false;
-    uint16_t hdr = *(uint16_t*)(blk + offset);
-    bool isWide = (hdr & 1) != 0;
-    uint32_t len = (hdr >> 6);
-    if (len == 0 || len >= 200) return false;
-    size_t n = len < outCap - 1 ? len : outCap - 1;
-    if (isWide) {
-        const uint16_t* w = (const uint16_t*)(blk + offset + 2);
-        for (size_t i = 0; i < n; i++) out[i] = (w[i] < 128) ? (char)w[i] : '?';
-    } else {
-        memcpy(out, blk + offset + 2, n);
-    }
-    out[n] = 0;
-    return true;
+    return UeReadFNameCached(compIdx, out, outCap, NULL);
+}
+
+static bool UeIsObjLiveOfClass(const void* obj, const char* expectedClassName) {
+    if (!g_ue.ready || !obj || !expectedClassName || !expectedClassName[0]) return false;
+    if (!FastPtrOk(obj) || !IsReadablePtr(obj, 0x20)) return false;
+    if (!FfrsUeObjectFlagsLive(*(const uint32_t*)((const uint8_t*)obj + 0x08))) return false;
+    const uint8_t* cls = *(const uint8_t* const*)((const uint8_t*)obj + 0x10);
+    if (!FastPtrOk(cls) || !IsReadablePtr(cls, 0x20)) return false;
+    char cnm[128];
+    if (!UeReadFName(*(const uint32_t*)(cls + 0x18), cnm, sizeof(cnm))) return false;
+    return strcmp(cnm, expectedClassName) == 0;
+}
+
+static bool UeIsFunctionLiveOfOuter(const void* fnObj, const char* outerClassName, const char* funcName) {
+    if (!UeIsObjLiveOfClass(fnObj, "Function")) return false;
+    if (!IsReadablePtr(fnObj, 0x28)) return false;
+    char fnm[128];
+    if (!UeReadFName(*(const uint32_t*)((const uint8_t*)fnObj + 0x18), fnm, sizeof(fnm))) return false;
+    if (strcmp(fnm, funcName) != 0) return false;
+    const uint8_t* outer = *(const uint8_t* const*)((const uint8_t*)fnObj + 0x20);
+    if (!FastPtrOk(outer) || !IsReadablePtr(outer, 0x20)) return false;
+    char onm[128];
+    if (!UeReadFName(*(const uint32_t*)(outer + 0x18), onm, sizeof(onm))) return false;
+    return strcmp(onm, outerClassName) == 0;
 }
 
 static bool UeGetObjName(const void* obj, char* out, size_t cap) {
@@ -273,14 +325,51 @@ static void UeFindPrimaryCodeSection(uint8_t* base, IMAGE_NT_HEADERS* nt, uint8_
     }
 }
 
+static bool UeProbeObjectVtableForProcessEvent(const void* probeObj) {
+    if (!probeObj || !IsReadablePtr(probeObj, 0x20)) return false;
+    if (!FfrsUeObjectFlagsLive(*(const uint32_t*)((const uint8_t*)probeObj + 0x08))) return false;
+    void** vtbl = *(void***)probeObj;
+    if (!IsReadablePtr(vtbl, 92 * 8)) return false;
+    for (int idx = 64; idx < 90; idx++) {
+        uint8_t* fn = (uint8_t*)vtbl[idx];
+        if (!FfrsUePtrInCodeSection(fn, g_ue.codeBase, g_ue.codeSize)) continue;
+        if (!IsReadablePtr(fn, 240)) continue;
+        if (FfrsUeBodyMatchesProcessEvent(fn, 240)) {
+            g_ue.processEventIdx = idx;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool UeEnsureProcessEventIdx(void) {
+    if (g_ue.processEventIdx >= 0) return true;
+    if (g_peRetryCooldown > 0) { g_peRetryCooldown--; return false; }
+    void* worldObj = (g_ue.gWorldPtr && IsReadablePtr(g_ue.gWorldPtr, 8)) ? *g_ue.gWorldPtr : NULL;
+    if (worldObj && UeProbeObjectVtableForProcessEvent(worldObj)) return true;
+    if (!g_ue.objArrBase || g_ue.itemStride <= 0) { g_peRetryCooldown = 12; return false; }
+    uint8_t** chunks = *(uint8_t***)(g_ue.objArrBase + 0x00);
+    if (IsReadablePtr(chunks, 8) && IsReadablePtr(chunks[0], 24 * (size_t)g_ue.itemStride)) {
+        for (int k = 0; k < 24; k++) {
+            uint8_t* cand = *(uint8_t**)(chunks[0] + (size_t)k * (size_t)g_ue.itemStride + (size_t)g_ue.itemObjOff);
+            if (UeProbeObjectVtableForProcessEvent(cand)) return true;
+        }
+    }
+    g_peRetryCooldown = 12;
+    return false;
+}
+
 static bool UeInit(void) {
     if (g_ue.ready) return true;
     HMODULE hExe = GetModuleHandleA(NULL);
     if (!hExe) return false;
     IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)hExe;
+    if (!IsReadablePtr(dos, sizeof(*dos)) || dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
     IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)((uint8_t*)hExe + dos->e_lfanew);
+    if (!IsReadablePtr(nt, sizeof(*nt)) || nt->Signature != IMAGE_NT_SIGNATURE) return false;
     g_ue.exeBase = (uint8_t*)hExe;
     g_ue.exeSize = nt->OptionalHeader.SizeOfImage;
+    g_peRetryCooldown = 0;
     UeFindPrimaryCodeSection(g_ue.exeBase, nt, &g_ue.codeBase, &g_ue.codeSize);
 
     /* 1. FNamePool (scan fast inside primary code section only) */
@@ -386,38 +475,9 @@ static bool UeInit(void) {
     }
     if (!g_ue.objArrBase) return false;
 
-    /* 4. ProcessEvent vtable index (UE5.4 default 0x4C, verified dynamically) */
+    /* 4. ProcessEvent vtable index (strict dynamic verification, fail-closed if unresolved) */
     g_ue.processEventIdx = -1;
-    void* probeObj = (g_ue.gWorldPtr && IsReadablePtr(g_ue.gWorldPtr, 8)) ? *g_ue.gWorldPtr : NULL;
-    if (!probeObj) {
-        uint8_t** chunks = *(uint8_t***)(g_ue.objArrBase + 0x00);
-        if (IsReadablePtr(chunks, 8) && IsReadablePtr(chunks[0], 512)) {
-            for (int k = 0; k < 24 && !probeObj; k++) {
-                uint8_t* cand = *(uint8_t**)(chunks[0] + (size_t)k * (size_t)g_ue.itemStride + (size_t)g_ue.itemObjOff);
-                if (IsReadablePtr(cand, 0x20)) probeObj = cand;
-            }
-        }
-    }
-    if (probeObj && IsReadablePtr(probeObj, 8)) {
-        void** vtbl = *(void***)probeObj;
-        if (IsReadablePtr(vtbl, 92 * 8)) {
-            for (int idx = 64; idx < 90; idx++) {
-                uint8_t* fn = (uint8_t*)vtbl[idx];
-                if (!IsReadablePtr(fn, 240) || fn < g_ue.codeBase || fn >= end) continue;
-                if (fn[0] == 0x40 && fn[1] == 0x55 && fn[2] == 0x56 && fn[3] == 0x57) {
-                    for (int k = 0; k < 220; k++) {
-                        if ((fn[k] == 0x00 && fn[k+1] == 0x04 && fn[k+2] == 0x00 && fn[k+3] == 0x00) ||
-                            (fn[k] == 0x02 && fn[k+1] == 0x04 && fn[k+2] == 0x00 && fn[k+3] == 0x00)) {
-                            g_ue.processEventIdx = idx;
-                            break;
-                        }
-                    }
-                }
-                if (g_ue.processEventIdx >= 0) break;
-            }
-        }
-    }
-    if (g_ue.processEventIdx < 0) g_ue.processEventIdx = 0x4C;
+    UeEnsureProcessEventIdx();
 
     /* 5. FField layout defaults (UE 5.6) + auto-verify on WorldSettings::TimeDilation */
     g_ue.childPropOff = 0x50;
@@ -428,37 +488,45 @@ static bool UeInit(void) {
     uint8_t** chunks = *(uint8_t***)(g_ue.objArrBase + 0x00);
     int32_t numEl = *(int32_t*)(g_ue.objArrBase + g_ue.numElOff);
     if (IsReadablePtr(chunks, 8) && numEl > 0 && numEl <= 4000000) {
-        for (int32_t i = 0; i < numEl; i++) {
-            uint8_t* ch = chunks[i >> 16];
-            if (!IsReadablePtr(ch, (size_t)g_ue.itemStride)) continue;
-            uint8_t* obj = *(uint8_t**)(ch + (size_t)(i & 0xFFFF) * (size_t)g_ue.itemStride + (size_t)g_ue.itemObjOff);
-            char nm[64], cnm[64];
-            if (UeGetObjName(obj, nm, sizeof(nm)) && strcmp(nm, "WorldSettings") == 0 &&
-                UeGetClassName(obj, cnm, sizeof(cnm)) && strcmp(cnm, "Class") == 0) {
-                bool found = false;
-                for (int co = 0x48; co <= 0x60 && !found; co += 8) {
-                    if (!IsReadablePtr(obj + co, 8)) continue;
-                    uint8_t* fp = *(uint8_t**)(obj + co);
-                    int nC[3] = {0x18, 0x20, 0x10}, nmC[3] = {0x20, 0x28, 0x18};
-                    for (int c = 0; c < 3 && !found; c++) {
-                        uint8_t* p = fp;
-                        for (int s = 0; s < 160 && IsReadablePtr(p, 0x60); s++) {
-                            char pn[64];
-                            if (UeReadFName(*(uint32_t*)(p + nmC[c]), pn, sizeof(pn)) && strcmp(pn, "TimeDilation") == 0) {
-                                g_ue.childPropOff = co; g_ue.ffieldNextOff = nC[c]; g_ue.ffieldNameOff = nmC[c];
-                                for (int oo = 0x3C; oo <= 0x58; oo += 4) {
-                                    uint32_t v = *(uint32_t*)(p + oo);
-                                    if (v >= 0x250 && v <= 0x650 && (v & 3) == 0) {
-                                        g_ue.fpropOffsetOff = oo; found = true; break;
+        int32_t lastChunk = (numEl - 1) >> 16;
+        bool foundWs = false;
+        for (int32_t ci = 0; ci <= lastChunk && !foundWs; ci++) {
+            if (!IsReadablePtr(&chunks[ci], 8)) continue;
+            uint8_t* ch = chunks[ci];
+            int32_t hi = (ci == lastChunk) ? ((numEl - 1) & 0xFFFF) : 65535;
+            if (!IsReadablePtr(ch, (size_t)(hi + 1) * (size_t)g_ue.itemStride)) continue;
+            for (int32_t j = 0; j <= hi; j++) {
+                uint8_t* obj = *(uint8_t**)(ch + (size_t)j * (size_t)g_ue.itemStride + (size_t)g_ue.itemObjOff);
+                if (!FastPtrOk(obj)) continue;
+                char nm[64], cnm[64];
+                if (UeGetObjName(obj, nm, sizeof(nm)) && strcmp(nm, "WorldSettings") == 0 &&
+                    UeGetClassName(obj, cnm, sizeof(cnm)) && strcmp(cnm, "Class") == 0) {
+                    bool found = false;
+                    for (int co = 0x48; co <= 0x60 && !found; co += 8) {
+                        if (!IsReadablePtr(obj + co, 8)) continue;
+                        uint8_t* fp = *(uint8_t**)(obj + co);
+                        int nC[3] = {0x18, 0x20, 0x10}, nmC[3] = {0x20, 0x28, 0x18};
+                        for (int c = 0; c < 3 && !found; c++) {
+                            uint8_t* p = fp;
+                            for (int s = 0; s < 160 && IsReadablePtr(p, 0x60); s++) {
+                                char pn[64];
+                                if (UeReadFName(*(uint32_t*)(p + nmC[c]), pn, sizeof(pn)) && strcmp(pn, "TimeDilation") == 0) {
+                                    g_ue.childPropOff = co; g_ue.ffieldNextOff = nC[c]; g_ue.ffieldNameOff = nmC[c];
+                                    for (int oo = 0x3C; oo <= 0x58; oo += 4) {
+                                        uint32_t v = *(uint32_t*)(p + oo);
+                                        if (v >= 0x250 && v <= 0x650 && (v & 3) == 0) {
+                                            g_ue.fpropOffsetOff = oo; found = true; break;
+                                        }
                                     }
+                                    break;
                                 }
-                                break;
+                                p = *(uint8_t**)(p + nC[c]);
                             }
-                            p = *(uint8_t**)(p + nC[c]);
                         }
                     }
+                    foundWs = true;
+                    break;
                 }
-                break;
             }
         }
     }
@@ -467,11 +535,11 @@ static bool UeInit(void) {
     {
         const uint8_t pMrp[] = {
             0x48,0x83,0xEC,0x28, 0x48,0x8B,0x05,0,0,0,0,
-            0x48,0x85,0xC0, 0x75,0x17, 0xE8,0,0x00,0x00,0x00,
+            0x48,0x85,0xC0, 0x75,0x17, 0xE8,0,0,0,0,
             0x48,0x85,0xC0, 0x75,0x0D, 0xF3,0x0F,0x10,0x05,0,0,0,0,
             0x48,0x83,0xC4,0x28, 0xC3, 0xF3,0x0F,0x10,0x40,0x28
         };
-        const char* mMrp = "xxxxxxx????xxxxxx?xxxxxxxxxxxx????xxxxxxxxxx";
+        const char* mMrp = "xxxxxxx????xxxxxx????xxxxxxxxx????xxxxxxxxxx";
         uint8_t* hit = ScanPattern(g_ue.codeBase, g_ue.codeSize, pMrp, mMrp, sizeof(pMrp));
         if (hit) {
             int32_t disp = *(int32_t*)(hit + 7);
@@ -500,6 +568,8 @@ static uint8_t* UeFindObjectByClassAndPrefix(const char* className, bool wantCdo
     if (!IsReadablePtr(chunks, 8)) return NULL;
 
     int32_t lastChunk = (n - 1) >> 16;
+    UeNameBlkCache nc = { 0xFFFFFFFFu, NULL, {0, 0}, {0, 0} };
+    UeMemCache objMem = {0, 0}, clsMem = {0, 0};
     for (int32_t ci = lastChunk; ci >= 0; ci--) {
         if (!IsReadablePtr(&chunks[ci], 8)) continue;
         uint8_t* ch = chunks[ci];
@@ -507,17 +577,18 @@ static uint8_t* UeFindObjectByClassAndPrefix(const char* className, bool wantCdo
         if (!IsReadablePtr(ch, (size_t)(hi + 1) * (size_t)g_ue.itemStride)) continue;
         for (int32_t j = hi; j >= 0; j--) {
             uint8_t* obj = *(uint8_t**)(ch + (size_t)j * (size_t)g_ue.itemStride + (size_t)g_ue.itemObjOff);
-            if (!FastPtrOk(obj)) continue;
+            if (!FastPtrOk(obj) || !UeCachedReadable(&objMem, obj, 0x28)) continue;
+            if (!FfrsUeObjectFlagsLive(*(const uint32_t*)(obj + 0x08))) continue;
             uint8_t* cls = *(uint8_t**)(obj + 0x10);
-            if (!FastPtrOk(cls)) continue;
+            if (!FastPtrOk(cls) || !UeCachedReadable(&clsMem, cls, 0x20)) continue;
             char cnm[128];
-            if (!UeReadFNameFast(*(const uint32_t*)(cls + 0x18), cnm, sizeof(cnm))) continue;
+            if (!UeReadFNameCached(*(const uint32_t*)(cls + 0x18), cnm, sizeof(cnm), &nc)) continue;
             if (strcmp(cnm, className) != 0) continue;
             char onm[128];
-            if (!UeReadFNameFast(*(const uint32_t*)(obj + 0x18), onm, sizeof(onm))) continue;
+            if (!UeReadFNameCached(*(const uint32_t*)(obj + 0x18), onm, sizeof(onm), &nc)) continue;
             bool isCdo = (strncmp(onm, "Default__", 9) == 0);
             if (wantCdo != isCdo) continue;
-            if (IsReadablePtr(obj, 0x28)) return obj;
+            return obj;
         }
     }
     return NULL;
@@ -539,6 +610,8 @@ static int UeFindAllLiveObjects(const char* className, uint8_t** outArr, int max
     if (!IsReadablePtr(chunks, 8)) return 0;
     int found = 0;
     int32_t lastChunk = (n - 1) >> 16;
+    UeNameBlkCache nc = { 0xFFFFFFFFu, NULL, {0, 0}, {0, 0} };
+    UeMemCache objMem = {0, 0}, clsMem = {0, 0};
     for (int32_t ci = lastChunk; ci >= 0 && found < maxOut; ci--) {
         if (!IsReadablePtr(&chunks[ci], 8)) continue;
         uint8_t* ch = chunks[ci];
@@ -546,16 +619,17 @@ static int UeFindAllLiveObjects(const char* className, uint8_t** outArr, int max
         if (!IsReadablePtr(ch, (size_t)(hi + 1) * (size_t)g_ue.itemStride)) continue;
         for (int32_t j = hi; j >= 0 && found < maxOut; j--) {
             uint8_t* obj = *(uint8_t**)(ch + (size_t)j * (size_t)g_ue.itemStride + (size_t)g_ue.itemObjOff);
-            if (!FastPtrOk(obj)) continue;
+            if (!FastPtrOk(obj) || !UeCachedReadable(&objMem, obj, 0x28)) continue;
+            if (!FfrsUeObjectFlagsLive(*(const uint32_t*)(obj + 0x08))) continue;
             uint8_t* cls = *(uint8_t**)(obj + 0x10);
-            if (!FastPtrOk(cls)) continue;
+            if (!FastPtrOk(cls) || !UeCachedReadable(&clsMem, cls, 0x20)) continue;
             char cnm[128];
-            if (!UeReadFNameFast(*(const uint32_t*)(cls + 0x18), cnm, sizeof(cnm))) continue;
+            if (!UeReadFNameCached(*(const uint32_t*)(cls + 0x18), cnm, sizeof(cnm), &nc)) continue;
             if (strcmp(cnm, className) != 0) continue;
             char onm[128];
-            if (!UeReadFNameFast(*(const uint32_t*)(obj + 0x18), onm, sizeof(onm))) continue;
+            if (!UeReadFNameCached(*(const uint32_t*)(obj + 0x18), onm, sizeof(onm), &nc)) continue;
             if (strncmp(onm, "Default__", 9) == 0) continue;
-            if (IsReadablePtr(obj, 0x28)) outArr[found++] = obj;
+            outArr[found++] = obj;
         }
     }
     return found;
@@ -607,6 +681,8 @@ static uint8_t* UeFindFunction(const char* outerClassName, const char* funcName)
     if (!IsReadablePtr(chunks, 8)) return NULL;
 
     int32_t lastChunk = (n - 1) >> 16;
+    UeNameBlkCache nc = { 0xFFFFFFFFu, NULL, {0, 0}, {0, 0} };
+    UeMemCache objMem = {0, 0}, clsMem = {0, 0}, outMem = {0, 0};
     for (int32_t ci = 0; ci <= lastChunk; ci++) {
         if (!IsReadablePtr(&chunks[ci], 8)) continue;
         uint8_t* ch = chunks[ci];
@@ -614,17 +690,18 @@ static uint8_t* UeFindFunction(const char* outerClassName, const char* funcName)
         if (!IsReadablePtr(ch, (size_t)(hi + 1) * (size_t)g_ue.itemStride)) continue;
         for (int32_t j = 0; j <= hi; j++) {
             uint8_t* obj = *(uint8_t**)(ch + (size_t)j * (size_t)g_ue.itemStride + (size_t)g_ue.itemObjOff);
-            if (!FastPtrOk(obj)) continue;
+            if (!FastPtrOk(obj) || !UeCachedReadable(&objMem, obj, 0x28)) continue;
+            if (!FfrsUeObjectFlagsLive(*(const uint32_t*)(obj + 0x08))) continue;
             uint8_t* cls = *(uint8_t**)(obj + 0x10);
-            if (!FastPtrOk(cls)) continue;
+            if (!FastPtrOk(cls) || !UeCachedReadable(&clsMem, cls, 0x20)) continue;
             char cnm[64];
-            if (!UeReadFNameFast(*(const uint32_t*)(cls + 0x18), cnm, sizeof(cnm)) || strcmp(cnm, "Function") != 0) continue;
+            if (!UeReadFNameCached(*(const uint32_t*)(cls + 0x18), cnm, sizeof(cnm), &nc) || strcmp(cnm, "Function") != 0) continue;
             char fnm[128];
-            if (!UeReadFNameFast(*(const uint32_t*)(obj + 0x18), fnm, sizeof(fnm)) || strcmp(fnm, funcName) != 0) continue;
+            if (!UeReadFNameCached(*(const uint32_t*)(obj + 0x18), fnm, sizeof(fnm), &nc) || strcmp(fnm, funcName) != 0) continue;
             uint8_t* outer = *(uint8_t**)(obj + 0x20);
-            if (!FastPtrOk(outer)) continue;
+            if (!FastPtrOk(outer) || !UeCachedReadable(&outMem, outer, 0x20)) continue;
             char onm[128];
-            if (UeReadFNameFast(*(const uint32_t*)(outer + 0x18), onm, sizeof(onm)) && strcmp(onm, outerClassName) == 0) {
+            if (UeReadFNameCached(*(const uint32_t*)(outer + 0x18), onm, sizeof(onm), &nc) && strcmp(onm, outerClassName) == 0) {
                 return obj;
             }
         }
@@ -633,11 +710,15 @@ static uint8_t* UeFindFunction(const char* outerClassName, const char* funcName)
 }
 
 static bool UeCallProcessEvent(void* obj, void* fn, void* params) {
-    if (!g_ue.ready || !obj || !fn || g_ue.processEventIdx < 0) return false;
-    if (!IsReadablePtr(obj, 8)) return false;
+    if (!g_ue.ready || !obj || !fn) return false;
+    if (!UeEnsureProcessEventIdx()) return false;
+    if (!IsReadablePtr(obj, 0x20) || !IsReadablePtr(fn, 0x20)) return false;
+    if (!FfrsUeObjectFlagsLive(*(const uint32_t*)((const uint8_t*)obj + 0x08))) return false;
+    if (!FfrsUeObjectFlagsLive(*(const uint32_t*)((const uint8_t*)fn + 0x08))) return false;
     void** vtbl = *(void***)obj;
     if (!IsReadablePtr(&vtbl[g_ue.processEventIdx], 8)) return false;
     PFN_ProcessEvent pe = (PFN_ProcessEvent)vtbl[g_ue.processEventIdx];
+    if (!FfrsUePtrInCodeSection((const void*)pe, g_ue.codeBase, g_ue.codeSize)) return false;
     if (!IsReadablePtr((const void*)pe, 8)) return false;
     pe(obj, fn, params);
     return true;
@@ -690,17 +771,18 @@ static void UeDumpReflectionWithParams(const wchar_t* outPath, const char* const
                 if (!IsReadablePtr(ch, (size_t)(hi + 1) * (size_t)g_ue.itemStride)) continue;
                 for (int32_t j = 0; j <= hi; j++) {
                     uint8_t* o = *(uint8_t**)(ch + (size_t)j * (size_t)g_ue.itemStride + (size_t)g_ue.itemObjOff);
-                    if (!FastPtrOk(o)) continue;
+                    if (!FastPtrOk(o) || !IsReadablePtr(o, 0x28)) continue;
+                    if (!FfrsUeObjectFlagsLive(*(uint32_t*)(o + 0x08))) continue;
                     uint8_t* cl = *(uint8_t**)(o + 0x10);
-                    if (!FastPtrOk(cl)) continue;
+                    if (!FastPtrOk(cl) || !IsReadablePtr(cl, 0x20)) continue;
                     char cn[64];
-                    if (!UeReadFNameFast(*(uint32_t*)(cl + 0x18), cn, sizeof(cn)) || strcmp(cn, "Function") != 0) continue;
+                    if (!UeReadFName(*(uint32_t*)(cl + 0x18), cn, sizeof(cn)) || strcmp(cn, "Function") != 0) continue;
                     uint8_t* outer = *(uint8_t**)(o + 0x20);
-                    if (!FastPtrOk(outer)) continue;
+                    if (!FastPtrOk(outer) || !IsReadablePtr(outer, 0x20)) continue;
                     char on[128];
-                    if (!UeReadFNameFast(*(uint32_t*)(outer + 0x18), on, sizeof(on)) || strcmp(on, classNames[c]) != 0) continue;
+                    if (!UeReadFName(*(uint32_t*)(outer + 0x18), on, sizeof(on)) || strcmp(on, classNames[c]) != 0) continue;
                     char fn[128];
-                    if (!UeReadFNameFast(*(uint32_t*)(o + 0x18), fn, sizeof(fn))) continue;
+                    if (!UeReadFName(*(uint32_t*)(o + 0x18), fn, sizeof(fn))) continue;
                     fprintf(f, "%s{\"name\":\"%s\",\"params\":[", fem++ ? "," : "", fn);
                     uint8_t* fp = IsReadablePtr(o, 0x68) ? *(uint8_t**)(o + g_ue.childPropOff) : NULL;
                     int pem = 0;

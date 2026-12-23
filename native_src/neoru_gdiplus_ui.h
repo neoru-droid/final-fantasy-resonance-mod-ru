@@ -51,9 +51,9 @@ int NeoruIsEn(void);
 
 /* Standard Boosty-first About-tab overlay URLs (slug must be a wide string literal, e.g. L"lost-bitcoin") */
 #define NEORU_OVERLAY_SITE_URL_RU_W(slug) \
-    L"https://neoru-droid.github.io/games/" slug L"/?utm_source=overlay&utm_campaign=" slug
+    L"https://neoru-droid.com/games/" slug L"/?utm_source=overlay&utm_campaign=" slug
 #define NEORU_OVERLAY_SITE_URL_EN_W(slug) \
-    L"https://neoru-droid.github.io/en/games/" slug L"/?utm_source=overlay&utm_campaign=" slug
+    L"https://neoru-droid.com/en/games/" slug L"/?utm_source=overlay&utm_campaign=" slug
 #define NEORU_OVERLAY_BOOSTY_URL_W(slug) \
     L"https://boosty.to/cd_tixo?utm_source=overlay&utm_campaign=" slug
 
@@ -175,6 +175,9 @@ typedef int (WINAPI *NeoruGdipDisposeImageFn)(void *);
 
 typedef IStream *(WINAPI *NeoruSHCreateMemStreamFn)(const BYTE *, UINT);
 
+/* Single process-wide refcounted GdiplusStartup token marker */
+#define NEORU_GP_SHARED_TOKEN 1
+
 typedef struct NeoruPargbSurface {
     HDC hdc;
     HBITMAP hbmp;
@@ -192,6 +195,7 @@ typedef struct NeoruGp {
     HMODULE hShlwapi;
     ULONG_PTR token;
     int initialized;
+    int ownsRuntimeRef;
 
     /* Lifecycle */
     NeoruGdiplusStartupFn Startup;
@@ -339,6 +343,182 @@ static inline void NeoruGpDestroyPargbSurface(NeoruGp *gp) {
     memset(s, 0, sizeof(*s));
 }
 
+typedef struct NeoruGpProcessRuntime {
+    volatile LONG lock;
+    LONG refCount;
+    HMODULE hGdiplus;
+    HMODULE hShlwapi;
+    ULONG_PTR token;
+    NeoruGdiplusStartupFn Startup;
+    NeoruGdiplusShutdownFn Shutdown;
+} NeoruGpProcessRuntime;
+
+static inline NeoruGpProcessRuntime *NeoruGpRuntimeState(void) {
+    static NeoruGpProcessRuntime s_rt;
+    return &s_rt;
+}
+
+static inline void NeoruGpLockRuntime(NeoruGpProcessRuntime *rt) {
+    while (InterlockedCompareExchange(&rt->lock, 1, 0) != 0) {
+        Sleep(0);
+    }
+}
+
+static inline void NeoruGpUnlockRuntime(NeoruGpProcessRuntime *rt) {
+    InterlockedExchange(&rt->lock, 0);
+}
+
+static inline int NeoruGpIsValidSteamIdValueW(const WCHAR *raw, DWORD len, DWORD cap) {
+    DWORD start = 0;
+    DWORD end;
+    DWORD i;
+    int hasNonZero = 0;
+    if (!raw || len == 0 || len >= cap) return 0;
+    end = len;
+    while (start < end && (raw[start] == L' ' || raw[start] == L'\t' || raw[start] == L'\r' || raw[start] == L'\n')) {
+        start++;
+    }
+    while (end > start && (raw[end - 1] == L' ' || raw[end - 1] == L'\t' || raw[end - 1] == L'\r' || raw[end - 1] == L'\n')) {
+        end--;
+    }
+    if (start == end) return 0;
+    for (i = start; i < end; ++i) {
+        WCHAR c = raw[i];
+        if (c < L'0' || c > L'9') return 0;
+        if (c != L'0') hasNonZero = 1;
+    }
+    return hasNonZero;
+}
+
+static inline int NeoruGpIsSteamLaunchPresent(void) {
+    WCHAR buf[32];
+    DWORD n = GetEnvironmentVariableW(L"SteamAppId", buf, 32);
+    if (NeoruGpIsValidSteamIdValueW(buf, n, 32)) return 1;
+    n = GetEnvironmentVariableW(L"SteamGameId", buf, 32);
+    if (NeoruGpIsValidSteamIdValueW(buf, n, 32)) return 1;
+    return 0;
+}
+
+static inline int NeoruGpAcquireRuntime(NeoruGp *gp) {
+    NeoruGpProcessRuntime *rt = NeoruGpRuntimeState();
+    NeoruGpStartupInput si;
+    HMODULE hGp = NULL;
+    HMODULE hSh = NULL;
+    NeoruGdiplusStartupFn startupFn = NULL;
+    NeoruGdiplusShutdownFn shutdownFn = NULL;
+    ULONG_PTR token = 0;
+
+    NeoruGpLockRuntime(rt);
+    if (rt->refCount == 0) {
+        hGp = LoadLibraryW(L"gdiplus.dll");
+        hSh = LoadLibraryW(L"shlwapi.dll");
+        if (!hGp || !hSh ||
+            !NeoruLoadProc(hGp, "GdiplusStartup", &startupFn) ||
+            !NeoruLoadProc(hGp, "GdiplusShutdown", &shutdownFn)) {
+            NeoruGpUnlockRuntime(rt);
+            if (hSh) FreeLibrary(hSh);
+            if (hGp) FreeLibrary(hGp);
+            return 0;
+        }
+        memset(&si, 0, sizeof(si));
+        si.GdiplusVersion = 1;
+        if (startupFn(&token, &si, NULL) != 0) {
+            NeoruGpUnlockRuntime(rt);
+            FreeLibrary(hSh);
+            FreeLibrary(hGp);
+            return 0;
+        }
+        rt->hGdiplus = hGp;
+        rt->hShlwapi = hSh;
+        rt->token = token;
+        rt->Startup = startupFn;
+        rt->Shutdown = shutdownFn;
+    }
+    rt->refCount += 1;
+    gp->hGdiplus = rt->hGdiplus;
+    gp->hShlwapi = rt->hShlwapi;
+    gp->token = rt->token;
+    gp->Startup = rt->Startup;
+    gp->Shutdown = rt->Shutdown;
+    gp->ownsRuntimeRef = 1;
+    NeoruGpUnlockRuntime(rt);
+    return 1;
+}
+
+static inline void NeoruGpReleaseRuntime(NeoruGp *gp) {
+    NeoruGpProcessRuntime *rt;
+    NeoruGdiplusShutdownFn shutdownFn = NULL;
+    ULONG_PTR token = 0;
+    HMODULE hGp = NULL;
+    HMODULE hSh = NULL;
+    if (!gp || !gp->ownsRuntimeRef) return;
+    gp->ownsRuntimeRef = 0;
+    rt = NeoruGpRuntimeState();
+    NeoruGpLockRuntime(rt);
+    if (rt->refCount > 0) {
+        rt->refCount -= 1;
+        if (rt->refCount == 0) {
+            shutdownFn = rt->Shutdown;
+            token = rt->token;
+            hGp = rt->hGdiplus;
+            hSh = rt->hShlwapi;
+            rt->Shutdown = NULL;
+            rt->Startup = NULL;
+            rt->token = 0;
+            rt->hGdiplus = NULL;
+            rt->hShlwapi = NULL;
+        }
+    }
+    NeoruGpUnlockRuntime(rt);
+    if (token && shutdownFn) shutdownFn(token);
+    if (hSh) FreeLibrary(hSh);
+    if (hGp) FreeLibrary(hGp);
+}
+
+static inline void NeoruGpResetRuntimeOnProcessExit(void) {
+    NeoruGpProcessRuntime *rt = NeoruGpRuntimeState();
+    rt->refCount = 0;
+    rt->token = 0;
+    rt->hGdiplus = NULL;
+    rt->hShlwapi = NULL;
+    rt->Startup = NULL;
+    rt->Shutdown = NULL;
+    rt->lock = 0;
+}
+
+static inline void NeoruGpDetachOnProcessExit(NeoruGp *gp) {
+    NeoruGpProcessRuntime *rt = NeoruGpRuntimeState();
+    if (!gp) return;
+    if (gp->ownsRuntimeRef && rt->refCount > 0) {
+        rt->refCount -= 1;
+    }
+    if (rt->refCount == 0) {
+        NeoruGpResetRuntimeOnProcessExit();
+    }
+    gp->initialized = 0;
+    gp->ownsRuntimeRef = 0;
+    gp->token = 0;
+    gp->hGdiplus = NULL;
+    gp->hShlwapi = NULL;
+    gp->Startup = NULL;
+    gp->Shutdown = NULL;
+    gp->pfc = NULL;
+    gp->sfLeft = NULL;
+    gp->sfCenter = NULL;
+    gp->sfRight = NULL;
+    gp->sfLeftWrap = NULL;
+    gp->sfCenterWrap = NULL;
+    gp->surface.hdc = NULL;
+    gp->surface.hbmp = NULL;
+    gp->surface.oldBmp = NULL;
+    gp->surface.bits = NULL;
+    gp->surface.bitmap = NULL;
+    gp->surface.graphics = NULL;
+    gp->surface.width = 0;
+    gp->surface.height = 0;
+    gp->surface.stride = 0;
+}
+
 static inline void NeoruGpShutdown(NeoruGp *gp) {
     if (!gp) return;
     NeoruGpDestroyPargbSurface(gp);
@@ -352,15 +532,7 @@ static inline void NeoruGpShutdown(NeoruGp *gp) {
     if (gp->pfc && gp->DeletePrivateFontCollection) {
         gp->DeletePrivateFontCollection(&gp->pfc);
     }
-    if (gp->token && gp->Shutdown) {
-        gp->Shutdown(gp->token);
-    }
-    if (gp->hShlwapi) {
-        FreeLibrary(gp->hShlwapi);
-    }
-    if (gp->hGdiplus) {
-        FreeLibrary(gp->hGdiplus);
-    }
+    NeoruGpReleaseRuntime(gp);
     memset(gp, 0, sizeof(*gp));
 }
 
@@ -460,20 +632,14 @@ static inline int NeoruGpInitStringFormats(NeoruGp *gp) {
 }
 
 static inline int NeoruGpInit(NeoruGp *gp) {
-    NeoruGpStartupInput si;
     if (!gp) return 0;
     memset(gp, 0, sizeof(*gp));
 
-    gp->hGdiplus = LoadLibraryW(L"gdiplus.dll");
-    gp->hShlwapi = LoadLibraryW(L"shlwapi.dll");
-    if (!gp->hGdiplus || !gp->hShlwapi || !NeoruGpLoadProcs(gp)) {
-        NeoruGpShutdown(gp);
+    if (!NeoruGpAcquireRuntime(gp)) {
         return 0;
     }
 
-    memset(&si, 0, sizeof(si));
-    si.GdiplusVersion = 1;
-    if (gp->Startup(&gp->token, &si, NULL) != 0) {
+    if (!NeoruGpLoadProcs(gp)) {
         NeoruGpShutdown(gp);
         return 0;
     }

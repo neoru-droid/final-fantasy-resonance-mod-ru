@@ -72,13 +72,27 @@ static bool FfrsWriteU8(uint8_t* obj, const char* prop, uint8_t val) {
 }
 
 /* =========================================================================
- * Dynamic Blueprint Function Library (BFL) Parameter Packing via FField
+ * Cached Blueprint Function Library (BFL) Lookup + FField Param Packing
  * ========================================================================= */
 typedef struct FfrsParamSlot {
     char name[64];
     char type[48];
     uint32_t offset;
 } FfrsParamSlot;
+
+#define FFRS_BFL_CACHE_CAP 48
+typedef struct FfrsBflCacheEntry {
+    const char* clsName;
+    const char* fnName;
+    uint8_t* cdo;
+    uint8_t* fn;
+    FfrsParamSlot slots[12];
+    int nSlots;
+    uint32_t lastMissMs;
+} FfrsBflCacheEntry;
+
+static FfrsBflCacheEntry g_bflCache[FFRS_BFL_CACHE_CAP] = {};
+static int g_bflCacheCount = 0;
 
 static int FfrsEnumFuncParams(uint8_t* fnObj, FfrsParamSlot* out, int maxOut) {
     if (!g_ue.ready || !IsReadablePtr(fnObj, 0x68) || !out || maxOut <= 0) return 0;
@@ -90,13 +104,104 @@ static int FfrsEnumFuncParams(uint8_t* fnObj, FfrsParamSlot* out, int maxOut) {
             uint8_t* fc = *(uint8_t**)(fp + 0x08);
             if (IsReadablePtr(fc, 8)) UeReadFName(*(uint32_t*)(fc + 0x00), tn, sizeof(tn));
             strncpy(out[n].name, pn, 63);
+            out[n].name[63] = 0;
             strncpy(out[n].type, tn, 47);
+            out[n].type[47] = 0;
             out[n].offset = *(uint32_t*)(fp + g_ue.fpropOffsetOff);
             n++;
         }
         fp = *(uint8_t**)(fp + g_ue.ffieldNextOff);
     }
     return n;
+}
+
+static FfrsBflCacheEntry* FfrsGetBflSlot(const char* clsName, const char* fnName) {
+    for (int i = 0; i < g_bflCacheCount; i++) {
+        if (strcmp(g_bflCache[i].clsName, clsName) == 0 && strcmp(g_bflCache[i].fnName, fnName) == 0) {
+            return &g_bflCache[i];
+        }
+    }
+    if (g_bflCacheCount >= FFRS_BFL_CACHE_CAP) return NULL;
+    FfrsBflCacheEntry* e = &g_bflCache[g_bflCacheCount++];
+    memset(e, 0, sizeof(*e));
+    e->clsName = clsName;
+    e->fnName = fnName;
+    return e;
+}
+
+static bool FfrsResolveFnCached(
+    const char* clsName,
+    const char* fnName,
+    uint8_t** outFn,
+    const FfrsParamSlot** outSlots,
+    int* outNSlots
+) {
+    *outFn = NULL;
+    if (outSlots) *outSlots = NULL;
+    if (outNSlots) *outNSlots = 0;
+    FfrsBflCacheEntry* e = FfrsGetBflSlot(clsName, fnName);
+    if (!e) {
+        uint8_t* fn = UeFindFunction(clsName, fnName);
+        if (!fn) return false;
+        *outFn = fn;
+        return true;
+    }
+    uint32_t now = (uint32_t)GetTickCount();
+    if (e->fn && UeIsFunctionLiveOfOuter(e->fn, clsName, fnName)) {
+        *outFn = e->fn;
+        if (outSlots) *outSlots = e->slots;
+        if (outNSlots) *outNSlots = e->nSlots;
+        return true;
+    }
+    if (e->lastMissMs != 0u && !FfrsIsCachedPtrExpired(now, e->lastMissMs, 2500u)) {
+        return false;
+    }
+    e->fn = UeFindFunction(clsName, fnName);
+    if (!e->fn) {
+        e->nSlots = 0;
+        e->lastMissMs = now ? now : 1u;
+        return false;
+    }
+    e->lastMissMs = 0u;
+    e->nSlots = FfrsEnumFuncParams(e->fn, e->slots, 12);
+    *outFn = e->fn;
+    if (outSlots) *outSlots = e->slots;
+    if (outNSlots) *outNSlots = e->nSlots;
+    return true;
+}
+
+static bool FfrsResolveBflCached(
+    const char* clsName,
+    const char* fnName,
+    uint8_t** outCdo,
+    uint8_t** outFn,
+    const FfrsParamSlot** outSlots,
+    int* outNSlots
+) {
+    *outCdo = NULL;
+    *outFn = NULL;
+    if (!FfrsResolveFnCached(clsName, fnName, outFn, outSlots, outNSlots)) return false;
+    FfrsBflCacheEntry* e = FfrsGetBflSlot(clsName, fnName);
+    if (!e) {
+        *outCdo = UeFindCDO(clsName);
+        return *outCdo != NULL;
+    }
+    if (e->cdo && UeIsObjLiveOfClass(e->cdo, clsName)) {
+        *outCdo = e->cdo;
+        return true;
+    }
+    uint32_t now = (uint32_t)GetTickCount();
+    if (e->lastMissMs != 0u && !FfrsIsCachedPtrExpired(now, e->lastMissMs, 2500u)) {
+        return false;
+    }
+    e->cdo = UeFindCDO(clsName);
+    if (!e->cdo) {
+        e->lastMissMs = now ? now : 1u;
+        return false;
+    }
+    e->lastMissMs = 0u;
+    *outCdo = e->cdo;
+    return true;
 }
 
 static bool FfrsSetWorldCtxIfNeeded(uint8_t* params, const FfrsParamSlot* slots, int nSlots) {
@@ -115,15 +220,15 @@ static bool FfrsSetWorldCtxIfNeeded(uint8_t* params, const FfrsParamSlot* slots,
 }
 
 static bool FfrsCallBflRaw(const char* clsName, const char* fnName, void* paramsBuf) {
-    uint8_t* cdo = UeFindCDO(clsName);
-    uint8_t* fn = UeFindFunction(clsName, fnName);
-    if (!cdo || !fn) return false;
+    uint8_t* cdo = NULL;
+    uint8_t* fn = NULL;
+    if (!FfrsResolveBflCached(clsName, fnName, &cdo, &fn, NULL, NULL)) return false;
     return UeCallProcessEvent(cdo, fn, paramsBuf);
 }
 
 static bool FfrsCallObjNoArgsI32(void* obj, const char* clsName, const char* fnName, int32_t* outRet) {
-    uint8_t* fn = UeFindFunction(clsName, fnName);
-    if (!obj || !fn) return false;
+    uint8_t* fn = NULL;
+    if (!obj || !FfrsResolveFnCached(clsName, fnName, &fn, NULL, NULL)) return false;
     uint8_t buf[64];
     memset(buf, 0, sizeof(buf));
     if (!UeCallProcessEvent(obj, fn, buf)) return false;
@@ -132,9 +237,9 @@ static bool FfrsCallObjNoArgsI32(void* obj, const char* clsName, const char* fnN
 }
 
 static bool FfrsCallBflInt3(const char* clsName, const char* fnName, int32_t v0, int32_t v1, int32_t v2, int32_t* outRet) {
-    uint8_t* cdo = UeFindCDO(clsName);
-    uint8_t* fn = UeFindFunction(clsName, fnName);
-    if (!cdo || !fn) return false;
+    uint8_t* cdo = NULL;
+    uint8_t* fn = NULL;
+    if (!FfrsResolveBflCached(clsName, fnName, &cdo, &fn, NULL, NULL)) return false;
     uint8_t buf[128];
     memset(buf, 0, sizeof(buf));
     *(int32_t*)(buf + 0x00) = v0;
@@ -154,12 +259,14 @@ static bool FfrsCallBflIntBool(const char* clsName, const char* fnName, int32_t 
 }
 
 static bool FfrsCallBflInt1(const char* clsName, const char* fnName, int32_t val, int32_t* outRet) {
-    uint8_t* cdo = UeFindCDO(clsName);
-    uint8_t* fn = UeFindFunction(clsName, fnName);
-    if (!cdo || !fn) return false;
+    uint8_t* cdo = NULL;
+    uint8_t* fn = NULL;
+    const FfrsParamSlot* slots = NULL;
+    int ns = 0;
+    if (!FfrsResolveBflCached(clsName, fnName, &cdo, &fn, &slots, &ns)) return false;
+    FfrsParamSlot localSlots[12];
+    if (!slots) { ns = FfrsEnumFuncParams(fn, localSlots, 12); slots = localSlots; }
 
-    FfrsParamSlot slots[12];
-    int ns = FfrsEnumFuncParams(fn, slots, 12);
     uint8_t buf[256];
     memset(buf, 0, sizeof(buf));
     FfrsSetWorldCtxIfNeeded(buf, slots, ns);
@@ -191,12 +298,14 @@ static bool FfrsCallBflInt1(const char* clsName, const char* fnName, int32_t val
 }
 
 static bool FfrsCallBflInt2(const char* clsName, const char* fnName, int32_t v0, int32_t v1, int32_t* outRet) {
-    uint8_t* cdo = UeFindCDO(clsName);
-    uint8_t* fn = UeFindFunction(clsName, fnName);
-    if (!cdo || !fn) return false;
+    uint8_t* cdo = NULL;
+    uint8_t* fn = NULL;
+    const FfrsParamSlot* slots = NULL;
+    int ns = 0;
+    if (!FfrsResolveBflCached(clsName, fnName, &cdo, &fn, &slots, &ns)) return false;
+    FfrsParamSlot localSlots[12];
+    if (!slots) { ns = FfrsEnumFuncParams(fn, localSlots, 12); slots = localSlots; }
 
-    FfrsParamSlot slots[12];
-    int ns = FfrsEnumFuncParams(fn, slots, 12);
     uint8_t buf[256];
     memset(buf, 0, sizeof(buf));
     FfrsSetWorldCtxIfNeeded(buf, slots, ns);
@@ -224,11 +333,14 @@ static bool FfrsCallBflInt2(const char* clsName, const char* fnName, int32_t v0,
 }
 
 static bool FfrsCallBflNoArgs(const char* clsName, const char* fnName, int32_t* outRet) {
-    uint8_t* cdo = UeFindCDO(clsName);
-    uint8_t* fn = UeFindFunction(clsName, fnName);
-    if (!cdo || !fn) return false;
-    FfrsParamSlot slots[8];
-    int ns = FfrsEnumFuncParams(fn, slots, 8);
+    uint8_t* cdo = NULL;
+    uint8_t* fn = NULL;
+    const FfrsParamSlot* slots = NULL;
+    int ns = 0;
+    if (!FfrsResolveBflCached(clsName, fnName, &cdo, &fn, &slots, &ns)) return false;
+    FfrsParamSlot localSlots[12];
+    if (!slots) { ns = FfrsEnumFuncParams(fn, localSlots, 12); slots = localSlots; }
+
     uint8_t buf[256];
     memset(buf, 0, sizeof(buf));
     FfrsSetWorldCtxIfNeeded(buf, slots, ns);
@@ -351,6 +463,41 @@ static void FfrsScanBackups(void) {
     }
 }
 
+static bool FfrsJoinPathW(wchar_t* dst, size_t cap, const wchar_t* dir, const wchar_t* leaf) {
+    if (!dst || cap == 0 || !dir || !leaf) return false;
+    int n = _snwprintf(dst, cap, L"%ls\\%ls", dir, leaf);
+    if (n <= 0 || (size_t)n >= cap) {
+        dst[0] = 0;
+        return false;
+    }
+    return true;
+}
+
+static void FfrsRemoveIncompleteBackupDir(const wchar_t* dir) {
+    wchar_t pat[MAX_PATH];
+    if (FfrsJoinPathW(pat, MAX_PATH, dir, L"*.sav")) {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                    wchar_t p[MAX_PATH];
+                    if (FfrsJoinPathW(p, MAX_PATH, dir, fd.cFileName)) DeleteFileW(p);
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    RemoveDirectoryW(dir);
+}
+
+static bool FfrsFileIsReadable(const wchar_t* path) {
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
+}
+
 static bool FfrsBackupSavesNow(void) {
     FfrsLocateSaveDir();
     if (!g_saveDir[0]) {
@@ -359,38 +506,67 @@ static bool FfrsBackupSavesNow(void) {
         return false;
     }
     wchar_t bkRoot[MAX_PATH];
-    _snwprintf(bkRoot, MAX_PATH - 1, L"%ls\\NeoruBackups", g_saveDir);
-    CreateDirectoryW(bkRoot, NULL);
+    if (!FfrsJoinPathW(bkRoot, MAX_PATH, g_saveDir, L"NeoruBackups")) {
+        FfrsSetStatus(L"Путь к папке бэкапов слишком длинный.", L"Backup folder path is too long.");
+        return false;
+    }
+    if (!CreateDirectoryW(bkRoot, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        FfrsSetStatus(L"Не удалось создать папку NeoruBackups.", L"Failed to create NeoruBackups folder.");
+        return false;
+    }
 
     SYSTEMTIME st;
     GetLocalTime(&st);
+    wchar_t stamp[48];
+    _snwprintf(stamp, 47, L"backup_%04u%02u%02u_%02u%02u%02u",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    stamp[47] = 0;
+
     wchar_t dstDir[MAX_PATH];
-    _snwprintf(dstDir, MAX_PATH - 1, L"%ls\\backup_%04u%02u%02u_%02u%02u%02u",
-               bkRoot, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    CreateDirectoryW(dstDir, NULL);
+    if (!FfrsJoinPathW(dstDir, MAX_PATH, bkRoot, stamp) || !CreateDirectoryW(dstDir, NULL)) {
+        FfrsSetStatus(L"Не удалось создать каталог резервной копии.", L"Failed to create backup directory.");
+        return false;
+    }
 
     wchar_t pat[MAX_PATH];
-    _snwprintf(pat, MAX_PATH - 1, L"%ls\\*.sav", g_saveDir);
+    if (!FfrsJoinPathW(pat, MAX_PATH, g_saveDir, L"*.sav")) {
+        RemoveDirectoryW(dstDir);
+        FfrsSetStatus(L"Путь к сейвам слишком длинный.", L"Save path is too long.");
+        return false;
+    }
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(pat, &fd);
+    int attempted = 0;
     int copied = 0;
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                attempted++;
                 wchar_t src[MAX_PATH], dst[MAX_PATH];
-                _snwprintf(src, MAX_PATH - 1, L"%ls\\%ls", g_saveDir, fd.cFileName);
-                _snwprintf(dst, MAX_PATH - 1, L"%ls\\%ls", dstDir, fd.cFileName);
-                if (CopyFileW(src, dst, FALSE)) copied++;
+                if (FfrsJoinPathW(src, MAX_PATH, g_saveDir, fd.cFileName) &&
+                    FfrsJoinPathW(dst, MAX_PATH, dstDir, fd.cFileName) &&
+                    CopyFileW(src, dst, FALSE)) {
+                    copied++;
+                }
             }
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
-    FfrsScanBackups();
-    if (copied > 0) {
+
+    FfrsCopyBatchStatus status = FfrsEvaluateCopyBatch(attempted, copied);
+    if (status == FFRS_COPY_OK) {
+        FfrsScanBackups();
         FfrsSetStatus(L"Резервная копия сейвов успешно создана.", L"Save backup created successfully.");
         return true;
     }
-    FfrsSetStatus(L"Файлы *.sav не найдены для резервной копии.", L"No *.sav files found to back up.");
+    FfrsRemoveIncompleteBackupDir(dstDir);
+    FfrsScanBackups();
+    if (status == FFRS_COPY_NONE) {
+        FfrsSetStatus(L"Файлы *.sav не найдены для резервной копии.", L"No *.sav files found to back up.");
+    } else {
+        FfrsSetStatus(L"Не удалось скопировать все файлы сейвов. Неполный бэкап удалён.",
+                      L"Failed to copy all save files. Incomplete backup removed.");
+    }
     return false;
 }
 
@@ -400,30 +576,64 @@ static bool FfrsRestoreLatestBackup(void) {
         FfrsSetStatus(L"Резервные копии сейвов пока отсутствуют.", L"No save backups found yet.");
         return false;
     }
-    wchar_t srcDir[MAX_PATH];
-    _snwprintf(srcDir, MAX_PATH - 1, L"%ls\\NeoruBackups\\backup_%ls", g_saveDir, g_st.lastBackupLabel);
-    wchar_t pat[MAX_PATH];
-    _snwprintf(pat, MAX_PATH - 1, L"%ls\\*.sav", srcDir);
+    wchar_t bkFolder[128];
+    _snwprintf(bkFolder, 127, L"NeoruBackups\\backup_%ls", g_st.lastBackupLabel);
+    bkFolder[127] = 0;
+    wchar_t srcDir[MAX_PATH], pat[MAX_PATH];
+    if (!FfrsJoinPathW(srcDir, MAX_PATH, g_saveDir, bkFolder) ||
+        !FfrsJoinPathW(pat, MAX_PATH, srcDir, L"*.sav")) {
+        FfrsSetStatus(L"Путь к бэкапу слишком длинный.", L"Backup path is too long.");
+        return false;
+    }
+
+    /* Fail closed before overwriting any live save if any backup file is unreadable. */
+    int preChecked = 0;
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(pat, &fd);
-    int restored = 0;
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                wchar_t src[MAX_PATH], dst[MAX_PATH];
-                _snwprintf(src, MAX_PATH - 1, L"%ls\\%ls", srcDir, fd.cFileName);
-                _snwprintf(dst, MAX_PATH - 1, L"%ls\\%ls", g_saveDir, fd.cFileName);
-                if (CopyFileW(src, dst, FALSE)) restored++;
+                wchar_t src[MAX_PATH];
+                if (!FfrsJoinPathW(src, MAX_PATH, srcDir, fd.cFileName) || !FfrsFileIsReadable(src)) {
+                    FindClose(h);
+                    FfrsSetStatus(L"Файл в бэкапе недоступен. Восстановление отменено.",
+                                  L"A backup file is unreadable. Restore cancelled.");
+                    return false;
+                }
+                preChecked++;
             }
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
-    if (restored > 0) {
+    if (preChecked == 0) {
+        FfrsSetStatus(L"В последнем бэкапе нет файлов *.sav.", L"Latest backup contains no *.sav files.");
+        return false;
+    }
+
+    int attempted = 0;
+    int restored = 0;
+    h = FindFirstFileW(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                attempted++;
+                wchar_t src[MAX_PATH], dst[MAX_PATH];
+                if (FfrsJoinPathW(src, MAX_PATH, srcDir, fd.cFileName) &&
+                    FfrsJoinPathW(dst, MAX_PATH, g_saveDir, fd.cFileName) &&
+                    CopyFileW(src, dst, FALSE)) {
+                    restored++;
+                }
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (FfrsCopyBatchSucceeded(attempted, restored)) {
         FfrsSetStatus(L"Последний бэкап сейвов восстановлен. Загрузите слот в игре.",
                       L"Latest save backup restored. Load your slot in-game.");
         return true;
     }
-    FfrsSetStatus(L"Не удалось восстановить бэкап.", L"Failed to restore backup.");
+    FfrsSetStatus(L"Восстановлены не все файлы бэкапа. Закройте меню сохранений и повторите.",
+                  L"Not all backup files could be restored. Close the save menu and retry.");
     return false;
 }
 
@@ -476,27 +686,79 @@ static void FfrsOpenUrlSafe(const wchar_t* url) {
 }
 
 /* =========================================================================
- * Live UE5.4 Battle, World, Party & Spawner Logic (Game Thread Only!)
+ * Live UE5.6 Battle, World, Party & Spawner Logic (Game Thread Only!)
  * ========================================================================= */
-static void FfrsApplyWorldTimeDilation(void) {
-    float targetSpd = FfrsSpeedFloat(g_st.speedIdx);
-    uint8_t* wsArr[24];
-    int nWs = UeFindAllLiveObjects("CPP_MuchaWorldSetting", wsArr, 24);
-    if (nWs == 0) {
-        nWs = UeFindAllLiveObjects("WorldSettings", wsArr, 24);
-    }
-    for (int i = 0; i < nWs; i++) {
-        float cur = 1.0f;
-        if (FfrsReadF32(wsArr[i], "TimeDilation", &cur) && cur > 0.05f && cur < 20.0f) {
-            FfrsWriteF32(wsArr[i], "TimeDilation", targetSpd);
+static uint8_t* g_cachedWs[24] = {};
+static int g_cachedWsCount = 0;
+static const char* g_cachedWsClass = "CPP_MuchaWorldSetting";
+static uint32_t g_cachedWsScanMs = 0;
+static int g_cachedTimeDilationOff = -1;
+static uint8_t* g_cachedSpdMgr = NULL;
+static uint32_t g_cachedSpdMgrScanMs = 0;
+static bool g_speedAppliedNonDefault = false;
+
+static uint8_t* g_cachedUnits[32] = {};
+static int g_cachedUnitsCount = 0;
+static uint32_t g_cachedUnitsScanMs = 0;
+static int32_t g_cachedPartyIds[FFRS_MAX_PARTY_HUD] = {0};
+static int g_cachedPartyCount = 0;
+static uint32_t g_cachedPartyScanMs = 0;
+static bool g_btlAppliedNonDefault = false;
+static uint32_t g_lastPeriodicDispatchMs = 0;
+
+static void FfrsRefreshCachedWorldSettings(bool force) {
+    uint32_t now = (uint32_t)GetTickCount();
+    int alive = 0;
+    for (int i = 0; i < g_cachedWsCount; i++) {
+        if (UeIsObjLiveOfClass(g_cachedWs[i], g_cachedWsClass)) {
+            g_cachedWs[alive++] = g_cachedWs[i];
         }
     }
-    uint8_t* spdMgr = UeFindLiveObject("CPP_BtlGameSpeedManager");
-    if (spdMgr) {
-        uint8_t* fn = UeFindFunction("CPP_BtlGameSpeedManager", "SetSequenceGameSpeed");
-        if (fn) {
-            FfrsParamSlot slots[4];
-            int ns = FfrsEnumFuncParams(fn, slots, 4);
+    g_cachedWsCount = alive;
+    if (force || (g_cachedWsCount == 0 && FfrsIsCachedPtrExpired(now, g_cachedWsScanMs, 2500u))) {
+        g_cachedWsScanMs = now ? now : 1u;
+        g_cachedWsClass = "CPP_MuchaWorldSetting";
+        g_cachedWsCount = UeFindAllLiveObjects(g_cachedWsClass, g_cachedWs, 24);
+        if (g_cachedWsCount == 0) {
+            g_cachedWsClass = "WorldSettings";
+            g_cachedWsCount = UeFindAllLiveObjects(g_cachedWsClass, g_cachedWs, 24);
+        }
+        g_cachedTimeDilationOff = -1;
+    }
+}
+
+static void FfrsApplyWorldTimeDilation(bool forceReset) {
+    if (g_st.speedIdx == 0 && !g_speedAppliedNonDefault && !forceReset) return;
+    bool forceScan = forceReset || (g_st.speedIdx > 0 && !g_speedAppliedNonDefault);
+    float targetSpd = FfrsSpeedFloat(g_st.speedIdx);
+    FfrsRefreshCachedWorldSettings(forceScan && g_cachedWsCount == 0);
+    for (int i = 0; i < g_cachedWsCount; i++) {
+        uint8_t* ws = g_cachedWs[i];
+        if (g_cachedTimeDilationOff < 0) {
+            g_cachedTimeDilationOff = UeFindPropOffset(ws, "TimeDilation");
+        }
+        if (g_cachedTimeDilationOff >= 0 && IsWritablePtr(ws + g_cachedTimeDilationOff, 4)) {
+            float cur = *(float*)(ws + g_cachedTimeDilationOff);
+            if (cur > 0.05f && cur < 20.0f) {
+                *(float*)(ws + g_cachedTimeDilationOff) = targetSpd;
+            }
+        }
+    }
+    uint32_t now = (uint32_t)GetTickCount();
+    if (!UeIsObjLiveOfClass(g_cachedSpdMgr, "CPP_BtlGameSpeedManager")) {
+        g_cachedSpdMgr = NULL;
+        if (forceScan || FfrsIsCachedPtrExpired(now, g_cachedSpdMgrScanMs, 2500u)) {
+            g_cachedSpdMgrScanMs = now ? now : 1u;
+            g_cachedSpdMgr = UeFindLiveObject("CPP_BtlGameSpeedManager");
+        }
+    }
+    if (g_cachedSpdMgr) {
+        uint8_t* fn = NULL;
+        const FfrsParamSlot* slots = NULL;
+        int ns = 0;
+        if (FfrsResolveFnCached("CPP_BtlGameSpeedManager", "SetSequenceGameSpeed", &fn, &slots, &ns)) {
+            FfrsParamSlot localSlots[4];
+            if (!slots) { ns = FfrsEnumFuncParams(fn, localSlots, 4); slots = localSlots; }
             uint8_t buf[64];
             memset(buf, 0, sizeof(buf));
             for (int i = 0; i < ns; i++) {
@@ -504,9 +766,10 @@ static void FfrsApplyWorldTimeDilation(void) {
                     *(float*)(buf + slots[i].offset) = targetSpd;
                 }
             }
-            UeCallProcessEvent(spdMgr, fn, buf);
+            UeCallProcessEvent(g_cachedSpdMgr, fn, buf);
         }
     }
+    g_speedAppliedNonDefault = (g_st.speedIdx > 0);
 }
 
 static void FfrsCollectPartyUnitIds(int32_t outIds[FFRS_MAX_PARTY_HUD], int* outCnt) {
@@ -518,6 +781,10 @@ static void FfrsCollectPartyUnitIds(int32_t outIds[FFRS_MAX_PARTY_HUD], int* out
             (*outCnt)++;
         }
     }
+    g_cachedPartyCount = *outCnt;
+    for (int i = 0; i < *outCnt; i++) g_cachedPartyIds[i] = outIds[i];
+    uint32_t now = (uint32_t)GetTickCount();
+    g_cachedPartyScanMs = now ? now : 1u;
 }
 
 static const wchar_t* FfrsNameByUnitId(int32_t uid, int slotFallback, bool isEn) {
@@ -549,6 +816,7 @@ static const wchar_t* FfrsNameByUnitId(int32_t uid, int slotFallback, bool isEn)
 
 typedef struct FfrsBattleUnitBaseline {
     uint8_t* ptr;
+    int32_t internalIndex;
     int32_t peakHp;
     int32_t maxMp;
     int32_t baseAtk;
@@ -599,12 +867,22 @@ static void FfrsApplyDifficultyMrpRate(float mult) {
 }
 
 static FfrsBattleUnitBaseline* FfrsGetOrRecordBattleBase(uint8_t* u) {
+    if (!IsReadablePtr(u, 0x260)) return NULL;
+    int32_t idx = *(int32_t*)(u + 0x0C);
+    FfrsBattleUnitBaseline* b = NULL;
     for (int i = 0; i < g_btlBaseCount; i++) {
-        if (g_btlBases[i].ptr == u) return &g_btlBases[i];
+        if (g_btlBases[i].ptr == u) {
+            if (g_btlBases[i].internalIndex == idx) return &g_btlBases[i];
+            b = &g_btlBases[i];
+            break;
+        }
     }
-    if (g_btlBaseCount >= 32 || !IsReadablePtr(u, 0x260)) return NULL;
-    FfrsBattleUnitBaseline* b = &g_btlBases[g_btlBaseCount++];
+    if (!b) {
+        if (g_btlBaseCount >= 32) return NULL;
+        b = &g_btlBases[g_btlBaseCount++];
+    }
     b->ptr = u;
+    b->internalIndex = idx;
     b->peakHp = *(int32_t*)(u + FFRS_BTL_OFF_CUR_HP);
     b->maxMp = *(int32_t*)(u + FFRS_BTL_OFF_MAX_MP);
     b->baseAtk = *(int32_t*)(u + FFRS_BTL_OFF_ATK);
@@ -615,61 +893,113 @@ static FfrsBattleUnitBaseline* FfrsGetOrRecordBattleBase(uint8_t* u) {
     return b;
 }
 
-static void FfrsApplyBattleLiveTick(void) {
-    uint8_t* units[32];
-    int nUnits = UeFindAllLiveObjects("CPP_BtlUnitParameter", units, 32);
+static int FfrsRefreshBattleUnitsCache(bool force, bool activeFeatures) {
+    uint32_t now = (uint32_t)GetTickCount();
+    int alive = 0;
+    for (int i = 0; i < g_cachedUnitsCount; i++) {
+        if (UeIsObjLiveOfClass(g_cachedUnits[i], "CPP_BtlUnitParameter") && IsWritablePtr(g_cachedUnits[i], 0x260)) {
+            g_cachedUnits[alive++] = g_cachedUnits[i];
+        }
+    }
+    bool lostUnit = (alive < g_cachedUnitsCount);
+    g_cachedUnitsCount = alive;
+    if (lostUnit) {
+        int keep = 0;
+        for (int i = 0; i < g_btlBaseCount; i++) {
+            if (UeIsObjLiveOfClass(g_btlBases[i].ptr, "CPP_BtlUnitParameter")) {
+                g_btlBases[keep++] = g_btlBases[i];
+            }
+        }
+        g_btlBaseCount = keep;
+    }
+    uint32_t ttl = activeFeatures ? 1000u : 2000u;
+    if (force || lostUnit || FfrsIsCachedPtrExpired(now, g_cachedUnitsScanMs, ttl)) {
+        g_cachedUnitsScanMs = now ? now : 1u;
+        g_cachedUnitsCount = UeFindAllLiveObjects("CPP_BtlUnitParameter", g_cachedUnits, 32);
+    }
+    return g_cachedUnitsCount;
+}
+
+static bool FfrsHasPendingRestore(void) {
+    return g_speedAppliedNonDefault || g_btlAppliedNonDefault || g_mrpRateCaptured;
+}
+
+static void FfrsApplyBattleLiveTick(bool includeHud, bool force) {
+    bool battleActive = FfrsHasActiveBattleFeatures(&g_st);
+    if (!includeHud && !battleActive && !g_btlAppliedNonDefault && !g_mrpRateCaptured && !force) {
+        return;
+    }
+
+    int nUnits = FfrsRefreshBattleUnitsCache(force, battleActive);
     g_st.inBattle = (nUnits > 0);
-    if (nUnits <= 0) g_btlBaseCount = 0;
+    if (nUnits <= 0 || (!battleActive && !g_btlAppliedNonDefault)) {
+        g_btlBaseCount = 0;
+        if (!battleActive) g_btlAppliedNonDefault = false;
+    }
 
     int32_t partyIds[FFRS_MAX_PARTY_HUD] = {0};
     int nParty = 0;
-    FfrsCollectPartyUnitIds(partyIds, &nParty);
-    g_st.inWorld = (nParty > 0);
-
-    /* Populate live HUD from SaveDataParty + SaveDataUnit (works both in world and battle!) */
-    for (int i = 0; i < FFRS_MAX_PARTY_HUD; i++) {
-        if (i < nParty) {
-            int32_t uid = partyIds[i];
-            int32_t hp = 0, mp = 0, mhp = 0, mmp = 0, lb = 0;
-            FfrsCallBflInt1("CPP_BFL_SaveDataUnit", "GetSaveDataUnitHitPoint", uid, &hp);
-            FfrsCallBflInt1("CPP_BFL_SaveDataUnit", "GetSaveDataUnitMagicPoint", uid, &mp);
-            FfrsCallBflInt2("CPP_BFL_SaveDataUnit", "GetBaseParameter", uid, 0, &mhp);
-            FfrsCallBflInt2("CPP_BFL_SaveDataUnit", "GetBaseParameter", uid, 1, &mmp);
-            if (mhp < hp) mhp = hp;
-            if (mhp <= 0) mhp = 100;
-            if (mmp < mp) mmp = mp;
-
-            if (g_st.inBattle) {
-                FfrsCallBflIntBool("CPP_BFL_Battle", "EnableMaxDamage", uid, (g_st.dmgMultIdx == 4) ? 1 : 0);
-                if (g_st.fullLimitBurst) {
-                    FfrsCallBflInt2("CPP_BFL_Battle", "SetBattleUnitLimitBurstPoint", uid, 200, NULL);
-                    lb = 200;
-                }
-            }
-
-            FfrsUnitHud* h = &g_st.party[i];
-            if (h->unitId != uid) h->level = 1;
-            h->valid = true;
-            h->unitId = uid;
-            wcsncpy(h->name, FfrsNameByUnitId(uid, i, NeoruIsEn() != 0), 39);
-            if (h->level <= 0) h->level = 1;
-            h->hp = hp; h->maxHp = mhp;
-            h->mp = mp; h->maxMp = mmp;
-            h->lbPct = lb;
+    bool needParty = includeHud || (g_st.inBattle && (g_st.fullLimitBurst || g_st.dmgMultIdx == 4 || g_btlAppliedNonDefault));
+    if (needParty) {
+        uint32_t now = (uint32_t)GetTickCount();
+        if (includeHud || force || g_cachedPartyCount == 0 || FfrsIsCachedPtrExpired(now, g_cachedPartyScanMs, 1500u)) {
+            FfrsCollectPartyUnitIds(partyIds, &nParty);
         } else {
-            g_st.party[i].valid = false;
+            nParty = g_cachedPartyCount;
+            for (int i = 0; i < nParty; i++) partyIds[i] = g_cachedPartyIds[i];
+        }
+        g_st.inWorld = (nParty > 0);
+    }
+
+    /* Populate live HUD from SaveDataParty + SaveDataUnit only when UI is open or user triggered action. */
+    if (includeHud) {
+        for (int i = 0; i < FFRS_MAX_PARTY_HUD; i++) {
+            if (i < nParty) {
+                int32_t uid = partyIds[i];
+                int32_t hp = 0, mp = 0, mhp = 0, mmp = 0, lb = 0;
+                FfrsCallBflInt1("CPP_BFL_SaveDataUnit", "GetSaveDataUnitHitPoint", uid, &hp);
+                FfrsCallBflInt1("CPP_BFL_SaveDataUnit", "GetSaveDataUnitMagicPoint", uid, &mp);
+                FfrsCallBflInt2("CPP_BFL_SaveDataUnit", "GetBaseParameter", uid, 0, &mhp);
+                FfrsCallBflInt2("CPP_BFL_SaveDataUnit", "GetBaseParameter", uid, 1, &mmp);
+                if (mhp < hp) mhp = hp;
+                if (mhp <= 0) mhp = 100;
+                if (mmp < mp) mmp = mp;
+
+                FfrsUnitHud* h = &g_st.party[i];
+                if (h->unitId != uid) h->level = 1;
+                h->valid = true;
+                h->unitId = uid;
+                wcsncpy(h->name, FfrsNameByUnitId(uid, i, NeoruIsEn() != 0), 39);
+                if (h->level <= 0) h->level = 1;
+                h->hp = hp; h->maxHp = mhp;
+                h->mp = mp; h->maxMp = mmp;
+                h->lbPct = g_st.fullLimitBurst ? 200 : lb;
+            } else {
+                g_st.party[i].valid = false;
+            }
+        }
+    }
+
+    if (g_st.inBattle && (g_st.dmgMultIdx == 4 || g_st.fullLimitBurst || g_btlAppliedNonDefault)) {
+        for (int i = 0; i < nParty; i++) {
+            FfrsCallBflIntBool("CPP_BFL_Battle", "EnableMaxDamage", partyIds[i], (g_st.dmgMultIdx == 4) ? 1 : 0);
+            if (g_st.fullLimitBurst) {
+                FfrsCallBflInt2("CPP_BFL_Battle", "SetBattleUnitLimitBurstPoint", partyIds[i], 200, NULL);
+            }
         }
     }
 
     /* Keep DifficultyTable MRPointRate (+0x28) synced through battle & post-battle result screen */
-    FfrsApplyDifficultyMrpRate(FfrsExpMultFloat(g_st.expMrpMultIdx));
+    if (g_st.expMrpMultIdx > 0 || g_mrpRateCaptured) {
+        FfrsApplyDifficultyMrpRate(FfrsExpMultFloat(g_st.expMrpMultIdx));
+    }
 
-    if (nUnits <= 0) return;
+    if (nUnits <= 0 || (!battleActive && !g_btlAppliedNonDefault && !includeHud)) return;
 
     /* Live in-battle CPP_BtlUnitParameter enforcement (God Mode, Inf MP, Instant Stagger, Dmg/EXP/Gil/MRP/Drop) */
     int allyHudIdx = 0;
     for (int i = 0; i < nUnits; i++) {
-        uint8_t* u = units[i];
+        uint8_t* u = g_cachedUnits[i];
         if (!IsWritablePtr(u, 0x260)) continue;
         FfrsBattleUnitBaseline* b = FfrsGetOrRecordBattleBase(u);
         if (!b) continue;
@@ -689,12 +1019,13 @@ static void FfrsApplyBattleLiveTick(void) {
                 *(int32_t*)(u + FFRS_BTL_OFF_CUR_MP) = b->maxMp;
                 curMp = b->maxMp;
             }
-            /* Reversible live Ally ATK/MAG multiplier (x1/x2/x4/x8; xMax uses EnableMaxDamage) */
-            float dMult = (g_st.dmgMultIdx >= 1 && g_st.dmgMultIdx <= 3) ? FfrsDmgMultFloat(g_st.dmgMultIdx) : 1.0f;
-            *(int32_t*)(u + FFRS_BTL_OFF_ATK) = (int32_t)((float)b->baseAtk * dMult + 0.5f);
-            *(int32_t*)(u + FFRS_BTL_OFF_MAG) = (int32_t)((float)b->baseMag * dMult + 0.5f);
+            if (g_st.dmgMultIdx >= 1 || g_btlAppliedNonDefault) {
+                float dMult = (g_st.dmgMultIdx >= 1 && g_st.dmgMultIdx <= 3) ? FfrsDmgMultFloat(g_st.dmgMultIdx) : 1.0f;
+                *(int32_t*)(u + FFRS_BTL_OFF_ATK) = (int32_t)((float)b->baseAtk * dMult + 0.5f);
+                *(int32_t*)(u + FFRS_BTL_OFF_MAG) = (int32_t)((float)b->baseMag * dMult + 0.5f);
+            }
 
-            if (allyHudIdx < FFRS_MAX_PARTY_HUD) {
+            if (includeHud && allyHudIdx < FFRS_MAX_PARTY_HUD) {
                 FfrsUnitHud* h = &g_st.party[allyHudIdx];
                 h->valid = true;
                 h->level = (lv > 0 && lv < 999) ? lv : h->level;
@@ -710,33 +1041,37 @@ static void FfrsApplyBattleLiveTick(void) {
                 int32_t curBrk = *(int32_t*)(u + FFRS_BTL_OFF_CUR_BREAK);
                 if (curBrk > 1) *(int32_t*)(u + FFRS_BTL_OFF_CUR_BREAK) = 1;
             }
-            /* Reversible Enemy EXP, Gil & 100% Drop Rate (Vision MRP scales via DifficultyTable +0x28) */
-            float eMult = FfrsExpMultFloat(g_st.expMrpMultIdx);
-            float gMult = FfrsExpMultFloat(g_st.gilMultIdx);
-            *(int32_t*)(u + FFRS_BTL_OFF_EXP) = (int32_t)((float)b->baseExp * eMult + 0.5f);
-            *(int32_t*)(u + FFRS_BTL_OFF_GIL) = (int32_t)((float)b->baseGil * gMult + 0.5f);
-            *(int32_t*)(u + FFRS_BTL_OFF_DROP) = g_st.dropSteal100 ? 100 : b->baseDrop;
+            if (g_st.expMrpMultIdx > 0 || g_st.gilMultIdx > 0 || g_st.dropSteal100 || g_btlAppliedNonDefault) {
+                float eMult = FfrsExpMultFloat(g_st.expMrpMultIdx);
+                float gMult = FfrsExpMultFloat(g_st.gilMultIdx);
+                *(int32_t*)(u + FFRS_BTL_OFF_EXP) = (int32_t)((float)b->baseExp * eMult + 0.5f);
+                *(int32_t*)(u + FFRS_BTL_OFF_GIL) = (int32_t)((float)b->baseGil * gMult + 0.5f);
+                *(int32_t*)(u + FFRS_BTL_OFF_DROP) = g_st.dropSteal100 ? 100 : b->baseDrop;
+            }
         }
+    }
+    g_btlAppliedNonDefault = battleActive;
+}
+
+static void FfrsMaybeDumpQaReflection(void) {
+    if (g_st.qaDumped) return;
+    wchar_t envBuf[16] = {0};
+    if (GetEnvironmentVariableW(L"FFRS_QA_DUMP", envBuf, 16) > 0 && envBuf[0] == L'1') {
+        FfrsInitPaths();
+        UeDumpReflectionWithParams(g_dumpPath, kQaDumpClasses, FFRS_ARR_LEN(kQaDumpClasses));
+        g_st.qaDumped = true;
     }
 }
 
-static void FfrsRefreshTelemetryGameThread(void) {
-    int32_t gil = 0;
-    if (FfrsCallBflNoArgs("CPP_BFL_SaveDataPlayer", "GetCurrentMoney", &gil)) {
-        if (gil >= 0 && gil <= 999999999) g_st.gil = gil;
-    }
-    FfrsApplyBattleLiveTick();
-    FfrsApplyWorldTimeDilation();
-
-    /* Opt-in UE5 reflection dumper (strictly active ONLY when FFRS_QA_DUMP=1) */
-    if (!g_st.qaDumped) {
-        wchar_t envBuf[16] = {0};
-        if (GetEnvironmentVariableW(L"FFRS_QA_DUMP", envBuf, 16) > 0 && envBuf[0] == L'1') {
-            FfrsInitPaths();
-            UeDumpReflectionWithParams(g_dumpPath, kQaDumpClasses, FFRS_ARR_LEN(kQaDumpClasses));
-            g_st.qaDumped = true;
+static void FfrsRefreshTelemetryGameThread(bool includeHud, bool force, bool forceSpeedReset) {
+    if (includeHud) {
+        int32_t gil = 0;
+        if (FfrsCallBflNoArgs("CPP_BFL_SaveDataPlayer", "GetCurrentMoney", &gil)) {
+            if (gil >= 0 && gil <= 999999999) g_st.gil = gil;
         }
     }
+    FfrsApplyBattleLiveTick(includeHud, force);
+    FfrsApplyWorldTimeDilation(forceSpeedReset);
 }
 
 static void FfrsOnGameThreadCmd(int cmdId, int arg) {
@@ -744,8 +1079,11 @@ static void FfrsOnGameThreadCmd(int cmdId, int arg) {
 
     switch ((FfrsCmdId)cmdId) {
         case FFRS_CMD_REFRESH_TELEM:
+            FfrsRefreshTelemetryGameThread(arg == 0, false, false);
+            break;
+
         case FFRS_CMD_APPLY_ALL:
-            FfrsRefreshTelemetryGameThread();
+            FfrsRefreshTelemetryGameThread(true, true, false);
             break;
 
         case FFRS_CMD_PANIC_RESET: {
@@ -753,8 +1091,12 @@ static void FfrsOnGameThreadCmd(int cmdId, int arg) {
             int32_t pids[FFRS_MAX_PARTY_HUD] = {0}; int np = 0;
             FfrsCollectPartyUnitIds(pids, &np);
             for (int i = 0; i < np; i++) FfrsCallBflIntBool("CPP_BFL_Battle", "EnableMaxDamage", pids[i], 0);
-            FfrsApplyBattleLiveTick();
-            FfrsApplyWorldTimeDilation();
+            FfrsApplyBattleLiveTick(true, true);
+            FfrsApplyWorldTimeDilation(true);
+            FfrsRestoreDifficultyMrpRate();
+            g_btlBaseCount = 0;
+            g_btlAppliedNonDefault = false;
+            g_speedAppliedNonDefault = false;
             FfrsSetStatus(L"Все функции мода сброшены к штатным значениям.",
                           L"All mod toggles reset to vanilla defaults.");
             break;
@@ -762,7 +1104,7 @@ static void FfrsOnGameThreadCmd(int cmdId, int arg) {
 
         case FFRS_CMD_ADD_GIL:
             if (FfrsCallBflIntBool("CPP_BFL_SaveDataPlayer", "AddCurrentMoney", arg, 0)) {
-                FfrsRefreshTelemetryGameThread();
+                FfrsRefreshTelemetryGameThread(true, false, false);
                 FfrsSetStatus(L"Гил начислен на счёт отряда.", L"Gil added to party balance.");
             } else {
                 FfrsSetStatus(L"Загрузите сохранение, чтобы начислить Гил.", L"Load a save first to add Gil.");
@@ -774,7 +1116,7 @@ static void FfrsOnGameThreadCmd(int cmdId, int arg) {
             *(int32_t*)(buf + 0) = 9999999;
             buf[4] = 1; buf[5] = 0;
             if (FfrsCallBflRaw("CPP_BFL_SaveDataPlayer", "SetCurrentMoney", buf)) {
-                FfrsRefreshTelemetryGameThread();
+                FfrsRefreshTelemetryGameThread(true, false, false);
                 FfrsSetStatus(L"Счёт отряда установлен на 9 999 999 Гил.", L"Party Gil set to 9,999,999.");
             }
             break;
@@ -783,7 +1125,9 @@ static void FfrsOnGameThreadCmd(int cmdId, int arg) {
         case FFRS_CMD_HEAL_PARTY: {
             for (int i = 0; i < g_btlBaseCount; i++) {
                 uint8_t* u = g_btlBases[i].ptr;
-                if (IsWritablePtr(u, 0x260) && *(uint8_t*)(u + FFRS_BTL_OFF_RELATION) == 1) {
+                if (UeIsObjLiveOfClass(u, "CPP_BtlUnitParameter") && IsWritablePtr(u, 0x260) &&
+                    *(int32_t*)(u + 0x0C) == g_btlBases[i].internalIndex &&
+                    *(uint8_t*)(u + FFRS_BTL_OFF_RELATION) == 1) {
                     if (g_btlBases[i].peakHp > 0) *(int32_t*)(u + FFRS_BTL_OFF_CUR_HP) = g_btlBases[i].peakHp;
                     if (g_btlBases[i].maxMp > 0) *(int32_t*)(u + FFRS_BTL_OFF_CUR_MP) = g_btlBases[i].maxMp;
                 }
@@ -797,7 +1141,7 @@ static void FfrsOnGameThreadCmd(int cmdId, int arg) {
                 FfrsCallBflInt2("CPP_BFL_SaveDataUnit", "SetSaveDataUnitHitPoint", pids[i], (mhp > 0 ? mhp : 9999), NULL);
                 FfrsCallBflInt2("CPP_BFL_SaveDataUnit", "SetSaveDataUnitMagicPoint", pids[i], (mmp > 0 ? mmp : 999), NULL);
             }
-            FfrsRefreshTelemetryGameThread();
+            FfrsRefreshTelemetryGameThread(true, false, false);
             FfrsSetStatus(L"HP и MP отряда восстановлены.", L"Party HP & MP restored.");
             break;
         }
@@ -861,7 +1205,7 @@ static void FfrsOnGameThreadCmd(int cmdId, int arg) {
                 FfrsCallBflInt1("CPP_BFL_SaveDataUnit", "GetSaveDataUnitExperience", pids[i], &curExp);
                 FfrsCallBflInt2("CPP_BFL_SaveDataUnit", "SetSaveDataUnitExperience", pids[i], curExp + 50000, NULL);
             }
-            FfrsRefreshTelemetryGameThread();
+            FfrsRefreshTelemetryGameThread(true, false, false);
             FfrsSetStatus(L"Опыт (+50 000) начислен.", L"+50,000 EXP granted.");
             break;
         }
@@ -886,7 +1230,7 @@ static void FfrsOnGameThreadCmd(int cmdId, int arg) {
                 if (arg >= 0 && arg < np && i != arg) continue;
                 FfrsCallBflInt3("CPP_BFL_SaveDataUnit", "AddBaseParameter", pids[i], 0, 500, NULL);
             }
-            FfrsRefreshTelemetryGameThread();
+            FfrsRefreshTelemetryGameThread(true, false, false);
             FfrsSetStatus(L"Макс. HP усилен (+500 HP).", L"Max HP boosted (+500 HP).");
             break;
         }
@@ -950,12 +1294,18 @@ static void FfrsOnInit(void) {
     FfrsScanBackups();
 }
 
-static void FfrsOnPeriodicTick(void) {
-    static int s_tickDiv = 0;
-    s_tickDiv++;
-    if ((s_tickDiv % 3) == 0) {
-        FfrsDispatchGameThread(FFRS_CMD_REFRESH_TELEM, 0);
-    }
+static void FfrsOnUeReady(void) {
+    FfrsMaybeDumpQaReflection();
+}
+
+static void FfrsOnPeriodicTick(bool viewOpen) {
+    bool hasActive = FfrsHasActiveContinuousFeatures(&g_st);
+    bool hasPendingRestore = FfrsHasPendingRestore();
+    uint32_t interval = FfrsPeriodicIntervalMs(viewOpen, hasActive, hasPendingRestore, g_st.inBattle);
+    uint32_t now = (uint32_t)GetTickCount();
+    if (!FfrsShouldRunTimerWork(now, g_lastPeriodicDispatchMs, interval)) return;
+    g_lastPeriodicDispatchMs = now ? now : 1u;
+    FfrsDispatchGameThread(FFRS_CMD_REFRESH_TELEM, viewOpen ? 0 : 1);
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {

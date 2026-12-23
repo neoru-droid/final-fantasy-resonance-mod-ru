@@ -1,6 +1,6 @@
 1 VERSIONINFO
-FILEVERSION 1,0,1,0
-PRODUCTVERSION 1,0,1,0
+FILEVERSION 1,0,2,0
+PRODUCTVERSION 1,0,2,0
 FILEOS 0x40004
 FILETYPE 0x2
 BEGIN
@@ -10,12 +10,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "neoru-droid"
       VALUE "FileDescription", "Final Fantasy Resonance Crystal Tablet Plugin"
-      VALUE "FileVersion", "1.0.1.0"
+      VALUE "FileVersion", "1.0.2.0"
       VALUE "InternalName", "winhttp.dll"
       VALUE "LegalCopyright", "Copyright (c) 2026 neoru-droid"
       VALUE "OriginalFilename", "winhttp.dll"
       VALUE "ProductName", "Resonance Crystal Tablet"
-      VALUE "ProductVersion", "1.0.1.0"
+      VALUE "ProductVersion", "1.0.2.0"
     END
   END
   BLOCK "VarFileInfo"

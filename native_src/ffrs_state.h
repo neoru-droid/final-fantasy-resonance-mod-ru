@@ -8,7 +8,7 @@
 #include <ctype.h>
 #include "ffrs_catalog.h"
 
-#define FFRS_MOD_VERSION_W L"1.0.1"
+#define FFRS_MOD_VERSION_W L"1.0.2"
 #define FFRS_MAX_PARTY_HUD 4
 #define FFRS_MAX_SPAWNER_ROWS 7
 
@@ -109,6 +109,21 @@ typedef struct FfrsSpawnerRow {
     const char* en;
     const wchar_t* ru;
 } FfrsSpawnerRow;
+
+static inline bool FfrsHasActiveBattleFeatures(const FfrsModState* st) {
+    if (!st) return false;
+    return st->godMode || st->infMp || st->instantStagger || st->fullLimitBurst ||
+           st->dmgMultIdx > 0 || st->expMrpMultIdx > 0 || st->dropSteal100 || st->gilMultIdx > 0;
+}
+
+static inline bool FfrsHasActiveContinuousFeatures(const FfrsModState* st) {
+    if (!st) return false;
+    return FfrsHasActiveBattleFeatures(st) || st->speedIdx > 0;
+}
+
+static inline bool FfrsNeedsPeriodicGameThreadWork(const FfrsModState* st, bool viewOpen, bool hasPendingRestore) {
+    return viewOpen || hasPendingRestore || FfrsHasActiveContinuousFeatures(st);
+}
 
 static inline int FfrsCountActiveSeals(const FfrsModState* st) {
     if (!st) return 0;
